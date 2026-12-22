@@ -1,0 +1,19 @@
+#compdef pi-move
+# Hosts and tabs come from the Rex servers, asked on every Tab: both change
+# while a shell is open. The tabs are those of the host already on the line.
+local state out
+local -a items
+_arguments -s \
+  '--to[send the session to HOST instead of this machine]:Rex host:->host' \
+  '--home[home directory where the session goes]:directory:_directories' \
+  '--force[overwrite a copy there that has turns this one lacks]' \
+  '1:Rex host the tab runs on:->host' \
+  '2:tab running pi:->tab' && return
+case $state in
+  host)
+    out=$(pi-move complete hosts 2>/dev/null) && items=(${(f)out})
+    _describe 'Rex host' items ;;
+  tab)
+    out=$(pi-move complete tabs "${(Q)line[1]}" 2>/dev/null) && items=(${(f)out})
+    _describe "tab running pi on ${(Q)line[1]}" items ;;
+esac

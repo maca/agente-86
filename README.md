@@ -1,118 +1,25 @@
 # pi-webchat
 
-A cleanroom web interface for pi coding sessions: an idiomatic Elm front end
-and a small Node daemon. Attach to running terminal sessions, watch them live
-(streaming text, thinking, tool cards, diffs, code highlighting), and drive
-them (prompt, steer/follow-up, abort, compact, model and thinking pickers).
+The generic pi workbench: the pi coding agent build, its harnesses and sandbox,
+the pass-sandbox gate, the browser tooling, the Gherkin QA skill, and the
+pi-webchat web UI.
 
-The feature set follows scottjab/pi-websession; the implementation is original
-and the wire protocol is ours (see `docs/PROTOCOL.md`). Queued steer/follow-up
-messages are shown with their real pi content, order and delivery lifecycle;
-the extension adapter observes `AgentSession.subscribe`/`queue_update` and uses
-`getSteeringMessages`, `getFollowUpMessages` and `clearQueue` from the public
-session API.
+Each aspect lives in its own top-level directory with a `default.nix` (and a
+module file where it supplies one):
 
-## Layout
+- `sandbox/` — Seatbelt/bubblewrap containment, `nixbin`, agent launchers
+- `pass-sandbox/` — pass-sandbox CLI, pinentry proxy, gate, ssh identity,
+  home-manager and NixOS modules
+- `browser/` — headless browser, chrome-ctl, CDP MCP, agent-browser,
+  visible-browser, chrome-headless skill generator
+- `harness/` — pi/claude/kimi harnesses, split-pane tools, extension bundle
+- `pi/` — pi coding agent package, extension check, pi-move, generic extensions
+- `pi-ls/` — the language server (Rust)
+- `skills/` — agent skill staging and generic skills
+- `pi-webchat/` — the web UI (`backend/`, `frontend/`, Elm tests, docs, darwin module)
+- `tests/` — the sandbox suite entry point `run-all.sh`
 
-```
-frontend/src/Main.elm              Browser.element + SSE port
-frontend/src/PiWebchat/App.elm     page state, sessions, commands
-frontend/src/PiWebchat/Protocol.elm  wire types, decoders, command encoders
-frontend/src/PiWebchat/Session.elm   opaque session state reducer
-frontend/src/PiWebchat/Approvals.elm pass-sandbox prompts (Allow/Deny, cold SSH)
-frontend/src/PiWebchat/Transcript.elm, Tool.elm, Composer.elm
-frontend/src/PiWebchat/Markdown.elm, Highlight.elm, Diff.elm, Ansi.elm
-frontend/src/PiWebchat/Internal/   implementation modules behind the public ones
-frontend/static/                   index.html shell, styles.css, built main.js
-backend/src/daemon.ts              host daemon: HTTP + SSE + unix-socket ingest
-backend/src/extension.ts           pi extension attached to a running session
-backend/src/extension-core.ts      event mapping, bounded queue, command dispatch
-backend/src/protocol.ts            shared wire types and validation
-tests/                             elm-test suites
-docs/                              PROTOCOL.md, STYLE.md, VM.md
-```
-
-## Build and test
-
-Elm (0.19.2) and Node 24 are enough; no npm dependencies.
-
-```sh
-export ELM_HOME=$PWD/.elm-home
-elm make frontend/src/Main.elm --output=frontend/static/main.js
-elm-test
-node --test backend/tests/*.test.ts
-```
-
-The Linux VM used for review runs the same commands; see `docs/VM.md`.
-
-## Run
-
-On coatlicue the daemon runs as a launchd user agent (nix-darwin
-`local.piWebchat.enable`, `systems/darwin/pi-webchat.nix` in `~/nix`).
-`pi-webchat-url` prints the login URL; the token lives in
-`~/.config/pi-webchat/token` and is never readable from sandboxes. The
-extension auto-loads in every pi session via
-`~/nix/pi/agent/extensions/pi-webchat.ts` and connects to
-`~/.local/state/pi-webchat/agent.sock`.
-
-Manual run:
-
-```sh
-node backend/src/daemon.ts --token-file ~/.config/pi-webchat/token --static frontend/static
-```
-
-Approving pass-sandbox prompts from the browser is off unless both are given:
-
-```sh
-  --pass-scope /Users/maca/nix           # repeatable; the only scopes served
-  --pass-ssh-host coatlicue.tail.internal  # host in the cold-cache SSH command
-  --pass-scope-salt NAME                   # PASS_SANDBOX_SCOPE those scopes use
-  --pass-gate-sock PATH                    # default ~/.pass-sandbox/gate.sock
-```
-
-The daemon subscribes to each scope on the gate's management socket. A
-warm-cache prompt is answered with Allow/Deny; a cold cache shows
-`ssh -t HOST 'cd DIR && pass-sandbox unlock ENTRY -t 900'` for the user to run,
-then retry. The browser never sees a secret or a passphrase field, and the
-daemon refuses to enable approvals without a token.
-
-Prompts appear as cards in the transcript of the session whose pi process ran
-the command (matched on the kernel's process ancestry the gate reports; see
-`docs/PROTOCOL.md`), with a badge in the sessions drawer and a jump link when
-one is out of view. Once resolved, a prompt stays in that transcript as a
-one-line record kept in pi's session file.
-
-## Style
-
-The reference is maca/form-toolkit: explicit exposing lists, `@docs` groups,
-small public modules with internals under `PiWebchat.Internal`, type
-annotations everywhere, and tests at the public API. See `docs/STYLE.md`.
-
-## Known limits
-
-- Custom terminal views (`ctx.ui.custom`, e.g. pi-magit, `/procs`) are not
-  mirrored; dialogs from other extensions only show a "terminal is waiting"
-  status.
-- Cold-cache unlocks need a terminal: the browser only shows the SSH command.
-- A prompt is linked to a pi process, not a session within it: sessions sharing
-  one process (in-process subagents) all point at the outermost of them. A pi
-  in a Linux sandbox with its own pid namespace cannot be matched; its prompts
-  fall back to the sessions working inside the scope, marked unattributed.
-- Headless `pi --mode rpc` sessions are not started by the daemon; it only
-  attaches to running sessions.
-- `new` from the browser needs a terminal command context (run `/webchat` in
-  the session once).
-- Nested pi-subagents children (spawned by a subagent) and workflow-owned
-  agents are not linked unless they appear as top-level `subagents:*`
-  lifecycle events; top-level children link by the `#<agentIdPrefix>` session
-  name suffix (`linkage:"inferred"`). Exact nested/workflow linkage needs
-  pi-subagents to expose child metadata or nested lifecycle events to
-  extensions, and resuming a finished agent from the browser needs an upstream
-  resume API.
-- pi's extension API does not forward `queue_update` to `pi.on` handlers and
-  does not expose `AgentSession` on `ExtensionContext`. The bundled extension
-  adapter captures the session through `AgentSession.prototype.bindExtensions`
-  and bridges its public queue methods; if that private capture ever breaks,
-  queue changes are omitted rather than invented. The browser can clear queued
-  messages (`clearQueue`) but cannot open pi's TUI "edit all queued messages"
-  editor, which is InteractiveMode-private.
+The flake has no nixpkgs input: `flake.nix` wires the aspects and exposes
+builders that take the caller's `pkgs` (and the personal tools it passes), plus
+the `darwinModules.pi-webchat`, `homeManagerModules.pass-sandbox`,
+`homeManagerModules.claude-code-linux` and `nixosModules.pass-sandbox` modules.

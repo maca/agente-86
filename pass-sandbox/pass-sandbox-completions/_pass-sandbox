@@ -1,0 +1,274 @@
+#compdef pass-sandbox
+# Completion for pass-sandbox v2 (see nix/sandbox/pass-sandbox.nix).
+#
+# `cp` is deliberately absent: the dispatcher rejects `pass-sandbox cp`
+# (it would otherwise be pass-through to `pass cp` — a within-store copy,
+# not the host-store import the name suggests).
+
+_pass-sandbox() {
+  local -a _ps_cmds
+  _ps_cmds=(
+    'init:setup key + vault + ssh key (idempotent)'
+    'copy:copy entries from the host pass store into the vault'
+    'unlock:grant an entry to the current directory'"'"'s scope (--for DIR: another one)'
+    'lock:revoke an entry from the current directory'"'"'s scope'
+    'clear:drop a directory'"'"'s whole scope (entries + gpg/ssh agents) — what workmux rm calls'
+    'locked:list the vault entries (the grantable catalog)'
+    'audit:prompts the pinentry proxy has recorded (host-side)'
+    'ls:this directory: scope, agents, and the tree of entries with locks on sealed ones'
+    'scope:per-directory stores: list|init|prepare|stage|sync|forget|agent'
+    'gpg:open or close this directory'"'"'s read window'
+    'browser:visible Chromium: setup|unlock|lock|status'
+    'ssh:lock or unlock the ssh key'
+    'sign-key:print the gpg signing identity + public key (verified commits)'
+    'help:show usage'
+    'show:decrypt and print an entry'
+    'insert:add a new entry'
+    'edit:edit an entry'
+    'generate:generate a new password'
+    'rm:remove an entry'
+    'mv:rename an entry'
+    'grep:search entry names'
+    'find:find entries'
+    'otp:show a one-time password'
+    'git:run git on the store'
+  )
+
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'command' _ps_cmds
+    return
+  fi
+
+  case "$words[2]" in
+    init)
+      _values 'init option' \
+        '--reset[start over: move the root and v1 leftovers aside, new key]' \
+        '--name[set the key identity]:name:' \
+        '--email[set the key email]:email:' \
+        '--help[show help]'
+      ;;
+    copy)
+      # The HOST pass store: `copy` is the one command that reads it.  In a
+      # sandbox it is unreadable by design (and copy is host-only anyway), so say
+      # that rather than offering the current directory's files.
+      _pass_sandbox_entries "$HOME/.password-store" "the host pass store" \
+        "copy runs on the host — ~/.password-store is not readable in a sandbox"
+      ;;
+    lock)
+      # lock --vault <entry>: complete vault entries with the flag offered.
+      if [[ "$words[CURRENT]" == -* ]]; then
+        _values 'lock option' '--vault[delete from the vault AND prune every scope]'
+        return 0
+      fi
+      _pass_sandbox_for entries && return 0
+      _pass_sandbox_vault_entries
+      ;;
+    unlock)
+      _pass_sandbox_for entries && return 0
+      if (( CURRENT == 4 )); then
+        # flavor: parked profiles named <entry>.<flavor>
+        _pass_sandbox_flavors "$HOME/.pass-sandbox/vault" "$words[3]"
+      else
+        _pass_sandbox_vault_entries
+      fi
+      ;;
+    clear)
+      # clear [--for DIR] [DIR ...] — a directory scope, not an entry.
+      _pass_sandbox_for more-dirs && return 0
+      _files -/
+      ;;
+    scope)
+      if (( CURRENT == 3 )); then
+        local -a _ps_scope
+        _ps_scope=(
+          'list:scopes with entries, agent state and directory'
+          'init:create the manifest for a directory'
+          'prepare:stage the store and start the scope gpg-agent'
+          'stage:reconcile the visible store with the manifest'
+          'sync:promote entries written inside a sandbox into the vault'
+          'forget:drop manifest + visible store (vault untouched)'
+          'agent:per-scope gpg-agents: up|down|status|reap'
+          'refresh:restart any agent (host or scope) wired by an older build'
+        )
+        _describe -t subcommand 'scope subcommand' _ps_scope
+        return
+      fi
+      case "$words[3]" in
+        agent)
+          if (( CURRENT == 4 )); then
+            local -a _ps_agent
+            _ps_agent=(
+              'up:start the scope gpg-agent'
+              'down:stop it'
+              'status:one line per scope: entries, directory, agent, policy'
+              'reap:stop the agents of scopes that no longer exist'
+            )
+            _describe -t subcommand 'scope agent subcommand' _ps_agent
+            return
+          fi
+          case "$words[4]" in
+            up|down) _pass_sandbox_for for ;;
+            *) ;;
+          esac
+          ;;
+        init|prepare|stage|sync|forget|refresh)
+          case "$words[3]" in
+            init)  _pass_sandbox_for dirs || _files -/ ;;
+            # stage takes a directory; scope keys are internal
+            stage) _pass_sandbox_for dirs || _files -/ ;;
+            prepare|sync|forget|refresh) _pass_sandbox_for for ;;
+          esac
+          ;;
+      esac
+      ;;
+    gpg)
+      if (( CURRENT == 3 )); then
+        _values 'gpg subcommand' \
+          'lock:drop the read window now' \
+          'unlock:one pinentry, then silent reads for the cache window'
+      else
+        _pass_sandbox_for for
+      fi
+      ;;
+    ssh)
+      if (( CURRENT == 3 )); then
+        local -a _ps_ssh
+        _ps_ssh=(
+          'init:create an ssh identity (--name is required)'
+          'unlock:load an identity into this directory'"'"'s agent for -t seconds'
+          'lock:remove an identity from this directory'"'"'s agent'
+          'pubkey:print a public key (works in a sandbox)'
+          'copy-id:install a pubkey on a server (host-key auth, host-only)'
+        )
+        _describe -t subcommand 'ssh subcommand' _ps_ssh
+      elif [[ "$words[3]" == "init" && "$words[CURRENT]" == -* ]]; then
+        _values 'init option' \
+          '--name[identity name (required)]:name:' \
+          '--force[replace an existing identity]'
+      elif [[ "$words[3]" == "unlock" && "$words[CURRENT]" == -* ]]; then
+        _values 'unlock option'           '-t[seconds the grant lasts (default 3600; 0 = until lock)]:seconds:'           '--for[apply to sandboxes launched in this directory]:directory:_pass_sandbox_scope_dirs'
+      fi
+      ;;
+    show|edit|rm|mv|cp|generate|insert|otp|ls)
+      # The store pass-sandbox ITSELF would use: the scope store inside a sandbox
+      # (PASS_STORE, set by the launcher), the shared vault on the host.  Never
+      # PASSWORD_STORE_DIR here: home-manager exports the HOST store there for
+      # every shell, and pass-sandbox deliberately ignores it — `copy` is the only
+      # command that reads the host store, and it is completed above.
+      _pass_sandbox_entries "${PASS_STORE:-$HOME/.pass-sandbox/vault}"
+      ;;
+    locked|sign-key|help|git)
+      ;;
+    audit)
+      _values 'audit option' '-n[number of prompts to show]:lines:'
+      ;;
+    *)
+      _files
+      ;;
+  esac
+}
+
+_pass_sandbox_entries() {
+  local dir="$1" label="$2" why="$3"
+  local -a entries
+  if [[ -d "$dir" ]]; then
+    entries=("$dir"/**/*.gpg(.N))
+    entries=(${entries#"$dir"/})
+    entries=(${entries%".gpg"})
+    if (( ${#entries} )); then
+      _multi_parts / entries
+    else
+      _message "no entries in $label"
+    fi
+  else
+    _message "${why:-$label is not readable here}"
+  fi
+  return 0
+}
+
+# Vault entries (the grantable catalog).
+_pass_sandbox_vault_entries() {
+  _pass_sandbox_entries "$HOME/.pass-sandbox/vault" "the vault"
+}
+
+# Complete the <flavor> part of a parked profile <entry>.<flavor>.
+_pass_sandbox_flavors() {
+  local dir="$1" base="$2"
+  local -a flav
+  if [[ -d "$dir" ]]; then
+    flav=("$dir"/"$base".*.gpg(.N))
+    flav=(${flav#"$dir"/})
+    flav=(${flav#$base.})
+    flav=(${flav%".gpg"})
+    if (( ${#flav} )); then
+      _multi_parts / flav
+    else
+      _message "no parked flavours for $base"
+    fi
+  else
+    _message "the vault is not readable here"
+  fi
+  return 0
+}
+
+# Shared completion for the `--for DIR` option (unlock, lock, and the scope
+# subcommands). Returns 0 when it has produced a completion — the caller
+# should stop — and 1 when --for is not in play, so the caller can complete
+# its own positional argument.
+#   $1 = what the subcommand takes AFTER `--for DIR`:
+#        'entries' vault entries (unlock/lock)
+#        'keys'    scope keys (scope stage)
+#        'dirs'    a directory positional (scope init, scope stage)
+#        'more-dirs' further directory positionals are allowed (clear)
+#        'for'     nothing — `--for` is the only argument
+_pass_sandbox_for() {
+  local after="$1"
+  local for_seen=0
+  (( CURRENT > 3 )) && (( ${words[3,CURRENT-1][(I)--for*]} )) && for_seen=1
+  # `--for DIR`: the next word is a directory
+  if [[ "$words[CURRENT-1]" == "--for" ]]; then
+    _pass_sandbox_scope_dirs
+    return 0
+  fi
+  # the option itself, in either spelling, or a prefix of it
+  if [[ "$words[CURRENT]" == "--for" || "$words[CURRENT]" == "--for="* || "$words[CURRENT]" == -* ]]; then
+    _pass_sandbox_for_option
+    return 0
+  fi
+  if (( for_seen )); then
+    [[ "$after" == "entries" ]] && _pass_sandbox_vault_entries
+    [[ "$after" == "more-dirs" ]] && _files -/
+    return 0
+  fi
+  # No positional argument and no --for yet: offer the one option there is.
+  if [[ "$after" == "for" ]]; then
+    _pass_sandbox_for_option
+    return 0
+  fi
+  return 1
+}
+
+_pass_sandbox_for_option() {
+  _values 'scope option' \
+    '--for[apply to sandboxes launched in this directory]:directory:_pass_sandbox_scope_dirs' \
+    '--help[show help]'
+}
+
+# Launch directories that already have a scope manifest (--for targets).
+_pass_sandbox_scope_dirs() {
+  local -a dirs
+  local m line
+  local base="$HOME/.pass-sandbox/scopes"
+  for m in "$base"/*/manifest(N); do
+    for line in "${(@f)"$(<$m)"}"; do
+      [[ "$line" == dir$'\t'* ]] && dirs+=("${line#dir$'\t'}")
+    done
+  done
+  if (( ${#dirs} )); then
+    _describe -t scopes 'scope directory' dirs
+  else
+    _files -/
+  fi
+}
+
+_pass-sandbox "$@"

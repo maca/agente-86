@@ -1,8 +1,8 @@
-elm-stuff/
-.elm-home/
+pi-webchat/elm-stuff/
+pi-webchat/.elm-home/
 node_modules/
-frontend/static/main.js
+pi-webchat/frontend/static/main.js
 *.html
-!frontend/static/index.html
+!pi-webchat/frontend/static/index.html
 graft/
 PLAN.md
