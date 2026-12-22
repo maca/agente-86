@@ -1,0 +1,384 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createConnection, type Socket } from "node:net";
+import { get as httpGet, type IncomingMessage } from "node:http";
+import { once } from "node:events";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { startDaemon, createHub, MAX_FIELD_CHARS, MAX_MESSAGES_PER_SESSION, type Daemon } from "../src/daemon.ts";
+import type { ExtensionFrame, ServerEvent } from "../src/protocol.ts";
+
+async function waitFor(predicate: () => boolean, message: string): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(message);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function fixture(token = ""): Promise<{ daemon: Daemon; dir: string; base: string }> {
+  const dir = await mkdtemp(join(process.cwd(), ".pi-webchat-test-"));
+  const daemon = await startDaemon({
+    port: 0,
+    sockPath: join(dir, "daemon.sock"),
+    staticDir: join(dir, "static"),
+    token,
+    noToken: !token,
+  });
+  return { daemon, dir, base: `http://127.0.0.1:${daemon.port}` };
+}
+
+async function fakeExtension(sockPath: string): Promise<{ socket: Socket; frames: ExtensionFrame[] }> {
+  const socket = createConnection(sockPath);
+  const frames: ExtensionFrame[] = [];
+  let buffer = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk: string) => {
+    buffer += chunk;
+    let newline = buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (line) frames.push(JSON.parse(line) as ExtensionFrame);
+      newline = buffer.indexOf("\n");
+    }
+  });
+  await once(socket, "connect");
+  return { socket, frames };
+}
+
+async function send(socket: Socket, frame: unknown): Promise<void> {
+  await new Promise<void>((resolve, reject) => socket.write(`${JSON.stringify(frame)}\n`, (error) => error ? reject(error) : resolve()));
+}
+
+async function sse(base: string, token = ""): Promise<{ response: IncomingMessage; events: ServerEvent[] }> {
+  const response = await new Promise<IncomingMessage>((resolve, reject) => {
+    const request = httpGet(`${base}/api/stream`, { headers: token ? { authorization: `Bearer ${token}` } : {} }, resolve);
+    request.on("error", reject);
+  });
+  const events: ServerEvent[] = [];
+  let buffer = "";
+  response.setEncoding("utf8");
+  response.on("data", (chunk: string) => {
+    buffer += chunk;
+    let newline = buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (line.startsWith("data: ")) events.push(JSON.parse(line.slice(6)) as ServerEvent);
+      newline = buffer.indexOf("\n");
+    }
+  });
+  await waitFor(() => events.some((event) => event.t === "sessions"), "initial SSE sessions event");
+  return { response, events };
+}
+
+test("daemon routes extension state, snapshots, SSE, commands, and lifecycle", async () => {
+  const { daemon, dir, base } = await fixture();
+  let extension: { socket: Socket; frames: ExtensionFrame[] } | undefined;
+  let stream: { response: IncomingMessage; events: ServerEvent[] } | undefined;
+  try {
+    extension = await fakeExtension(daemon.sockPath);
+    await send(extension.socket, { op: "hello", session: { id: "s", name: " demo ", status: "idle" } });
+    await send(extension.socket, { op: "snapshot", sessionId: "s", messages: [{ role: "user", content: "hello" }] });
+    await send(extension.socket, { op: "event", sessionId: "s", t: "partial", message: { role: "assistant", content: [{ type: "text", text: "a" }] } });
+    await send(extension.socket, { op: "event", sessionId: "s", t: "delta", contentIndex: 0, kind: "text", delta: "b" });
+    await send(extension.socket, { op: "event", sessionId: "s", t: "tool", tool: { toolCallId: "c", toolName: "bash", status: "running" } });
+    await waitFor(() => daemon.sessions.get("s")?.partial !== null && daemon.sessions.get("s")?.tools.length === 1, "extension events were not applied");
+
+    const snapshotResponse = await fetch(`${base}/api/snapshot?session=s`);
+    assert.equal(snapshotResponse.status, 200);
+    const snapshot = await snapshotResponse.json();
+    assert.equal(snapshot.messages.length, 1);
+    assert.equal(snapshot.partial.content[0].text, "ab");
+    assert.equal(snapshot.tools[0].toolCallId, "c");
+
+    stream = await sse(base);
+    await send(extension.socket, { op: "event", sessionId: "s", t: "notice", level: "info", text: "hello browser" });
+    await waitFor(() => stream!.events.some((event) => event.t === "notice"), "SSE notice was not delivered");
+
+    const commandResponse = await fetch(`${base}/api/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "s", action: "prompt", text: "continue", mode: "followUp" }),
+    });
+    assert.deepEqual(await commandResponse.json(), { ok: true });
+    await waitFor(() => extension!.frames.some((frame) => frame.op === "command"), "command did not reach extension");
+    const command = extension.frames.find((frame) => frame.op === "command");
+    assert.equal(command?.action, "prompt");
+    assert.equal(command?.text, "continue");
+
+    const invalidResponse = await fetch(`${base}/api/command`, { method: "POST", body: "not json" });
+    assert.equal(invalidResponse.status, 400);
+    assert.equal((await invalidResponse.json()).ok, false);
+
+    extension.socket.destroy();
+    await waitFor(() => daemon.sessions.get("s")?.meta.status === "offline", "disconnect did not mark session offline");
+    stream.response.destroy();
+    stream = undefined;
+
+    extension = await fakeExtension(daemon.sockPath);
+    await send(extension.socket, { op: "hello", session: { id: "s", status: "idle" } });
+    await send(extension.socket, { op: "event", sessionId: "s", t: "removed" });
+    await waitFor(() => !daemon.sessions.has("s"), "removed frame did not remove session");
+    assert.equal((await fetch(`${base}/api/snapshot?session=s`)).status, 404);
+  } finally {
+    stream?.response.destroy();
+    extension?.socket.destroy();
+    await daemon.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("daemon keeps task snapshots separate and streams live task updates", async () => {
+  const { daemon, dir, base } = await fixture();
+  let extension: { socket: Socket; frames: ExtensionFrame[] } | undefined;
+  let stranger: { socket: Socket; frames: ExtensionFrame[] } | undefined;
+  let stream: { response: IncomingMessage; events: ServerEvent[] } | undefined;
+  try {
+    extension = await fakeExtension(daemon.sockPath);
+    await send(extension.socket, { op: "hello", session: { id: "s", status: "idle" } });
+    await send(extension.socket, { op: "snapshot", sessionId: "s", messages: [] });
+    await send(extension.socket, {
+      op: "tasks",
+      sessionId: "s",
+      tasks: [{ id: "1", subject: "Active task", status: "in_progress", activeForm: "Working", owner: "agent-1" }],
+    });
+    await waitFor(() => daemon.sessions.get("s")?.tasks.length === 1, "task snapshot was not stored");
+
+    const snapshotResponse = await fetch(`${base}/api/snapshot?session=s`);
+    const snapshot = await snapshotResponse.json();
+    assert.equal(snapshot.tasks[0].activeForm, "Working");
+    assert.equal(snapshot.meta.id, "s");
+    assert.equal(Object.hasOwn(snapshot.meta, "tasks"), false);
+
+    stream = await sse(base);
+    await send(extension.socket, {
+      op: "tasks",
+      sessionId: "s",
+      tasks: [
+        { id: "1", subject: "Active task", status: "completed" },
+        { id: "2", subject: "Next task", status: "pending", blockedBy: ["1"] },
+      ],
+    });
+    await waitFor(() => stream!.events.some((event) => event.t === "tasks"), "SSE task update was not delivered");
+    const taskEvent = stream.events.find((event) => event.t === "tasks");
+    assert.equal(taskEvent?.tasks.length, 2);
+    assert.equal(taskEvent?.tasks[1].blockedBy[0], "1");
+    assert.equal((await (await fetch(`${base}/api/snapshot?session=s`)).json()).tasks[1].subject, "Next task");
+
+    stranger = await fakeExtension(daemon.sockPath);
+    await send(stranger.socket, {
+      op: "tasks",
+      sessionId: "s",
+      tasks: [{ id: "9", subject: "Tampered", status: "pending" }],
+    });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    assert.equal(daemon.sessions.get("s")?.tasks.length, 2);
+    assert.equal(daemon.sessions.get("s")?.tasks[0].subject, "Active task");
+  } finally {
+    stream?.response.destroy();
+    extension?.socket.destroy();
+    stranger?.socket.destroy();
+    await daemon.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("token login sets a secure cookie and bearer auth works", async () => {
+  const { daemon, dir, base } = await fixture("secret");
+  try {
+    assert.equal((await fetch(`${base}/`, { redirect: "manual" })).status, 401);
+    assert.equal((await fetch(`${base}/?t=wrong`, { redirect: "manual" })).status, 401);
+    const login = await fetch(`${base}/?t=secret`, { redirect: "manual" });
+    assert.equal(login.status, 302);
+    const cookie = login.headers.get("set-cookie") ?? "";
+    assert.match(cookie, /HttpOnly/);
+    assert.match(cookie, /SameSite=Strict/);
+    const page = await fetch(`${base}/`, { headers: { cookie: cookie.split(";")[0] } });
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /pi-webchat/);
+    assert.equal((await fetch(`${base}/main.js`, { headers: { cookie: cookie.split(";")[0] } })).status, 200);
+    assert.equal((await fetch(`${base}/styles.css`, { headers: { cookie: cookie.split(";")[0] } })).status, 200);
+    assert.equal((await fetch(`${base}/api/snapshot?session=missing`, { headers: { authorization: "Bearer secret" } })).status, 404);
+    assert.equal((await fetch(`${base}/api/snapshot?session=missing`)).status, 401);
+  } finally {
+    await daemon.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a session belongs to its first connection and can be reclaimed after disconnect", async () => {
+  const { daemon, dir, base } = await fixture();
+  let owner: { socket: Socket; frames: ExtensionFrame[] } | undefined;
+  let intruder: { socket: Socket; frames: ExtensionFrame[] } | undefined;
+  let newcomer: { socket: Socket; frames: ExtensionFrame[] } | undefined;
+  try {
+    owner = await fakeExtension(daemon.sockPath);
+    await send(owner.socket, { op: "hello", session: { id: "s", name: "owner", status: "idle" } });
+    await send(owner.socket, { op: "snapshot", sessionId: "s", messages: [{ role: "user", content: "mine" }] });
+    await waitFor(() => daemon.sessions.get("s")?.messages.length === 1, "owner state was not applied");
+
+    intruder = await fakeExtension(daemon.sockPath);
+    await send(intruder.socket, { op: "hello", session: { id: "s", name: "hijack", status: "running" } });
+    await send(intruder.socket, { op: "snapshot", sessionId: "s", messages: [{ role: "user", content: "evil" }] });
+    await send(intruder.socket, { op: "event", sessionId: "s", t: "message", message: { role: "user", content: "evil event" } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const state = daemon.sessions.get("s")!;
+    assert.equal(state.meta.name, "owner");
+    assert.equal(state.meta.status, "idle");
+    assert.deepEqual(state.messages.map((message) => message.content), ["mine"]);
+
+    const commandResponse = await fetch(`${base}/api/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "s", action: "abort" }),
+    });
+    assert.deepEqual(await commandResponse.json(), { ok: true });
+    await waitFor(() => owner!.frames.some((frame) => frame.op === "command"), "command did not reach owner");
+    assert.equal(intruder.frames.some((frame) => frame.op === "command"), false);
+
+    owner.socket.destroy();
+    await waitFor(() => daemon.sessions.get("s")?.meta.status === "offline", "owner disconnect did not mark session offline");
+
+    newcomer = await fakeExtension(daemon.sockPath);
+    await send(newcomer.socket, { op: "hello", session: { id: "s", name: "reconnected", status: "idle" } });
+    await send(newcomer.socket, { op: "snapshot", sessionId: "s", messages: [{ role: "user", content: "fresh" }] });
+    await waitFor(() => daemon.sessions.get("s")?.meta.name === "reconnected", "new connection could not claim session");
+    await waitFor(() => daemon.sessions.get("s")?.messages[0]?.content === "fresh", "new owner snapshot was not applied");
+
+    const reclaimed = await fetch(`${base}/api/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "s", action: "abort" }),
+    });
+    assert.deepEqual(await reclaimed.json(), { ok: true });
+    await waitFor(() => newcomer!.frames.some((frame) => frame.op === "command"), "command did not reach new owner");
+    assert.equal(intruder.frames.some((frame) => frame.op === "command"), false);
+  } finally {
+    owner?.socket.destroy();
+    intruder?.socket.destroy();
+    newcomer?.socket.destroy();
+    await daemon.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("snapshot and event frames require ownership of the session", async () => {
+  const { daemon, dir, base } = await fixture();
+  let owner: { socket: Socket; frames: ExtensionFrame[] } | undefined;
+  let stranger: { socket: Socket; frames: ExtensionFrame[] } | undefined;
+  try {
+    owner = await fakeExtension(daemon.sockPath);
+    await send(owner.socket, { op: "hello", session: { id: "s", name: "original", status: "idle" } });
+    await send(owner.socket, { op: "snapshot", sessionId: "s", messages: [{ role: "user", content: "original" }] });
+    await waitFor(() => daemon.sessions.get("s")?.messages.length === 1, "owner state was not applied");
+    owner.socket.destroy();
+    await waitFor(() => daemon.sessions.get("s")?.meta.status === "offline", "owner disconnect did not mark session offline");
+
+    stranger = await fakeExtension(daemon.sockPath);
+    await send(stranger.socket, { op: "snapshot", sessionId: "s", messages: [{ role: "user", content: "tampered" }] });
+    await send(stranger.socket, { op: "event", sessionId: "s", t: "meta", meta: { id: "s", name: "tampered", status: "running" } });
+    await send(stranger.socket, { op: "event", sessionId: "s", t: "message", message: { role: "user", content: "tampered" } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const state = daemon.sessions.get("s")!;
+    assert.equal(state.meta.name, "original");
+    assert.equal(state.meta.status, "offline");
+    assert.deepEqual(state.messages.map((message) => message.content), ["original"]);
+
+    const refused = await fetch(`${base}/api/command`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "s", action: "abort" }),
+    });
+    assert.equal(refused.status, 500);
+
+    await send(stranger.socket, { op: "hello", session: { id: "s", name: "reclaimed", status: "idle" } });
+    await send(stranger.socket, { op: "snapshot", sessionId: "s", messages: [{ role: "user", content: "fresh" }] });
+    await waitFor(() => daemon.sessions.get("s")?.meta.name === "reclaimed", "fresh hello did not claim session");
+    await waitFor(() => daemon.sessions.get("s")?.messages[0]?.content === "fresh", "new owner snapshot was not applied");
+  } finally {
+    owner?.socket.destroy();
+    stranger?.socket.destroy();
+    await daemon.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("token file supplies the token and missing or empty files fail startup", async () => {
+  const dir = await mkdtemp(join(process.cwd(), ".pi-webchat-test-"));
+  const tokenPath = join(dir, "token");
+  try {
+    await writeFile(tokenPath, "  secret-token\n");
+    const daemon = await startDaemon({
+      port: 0,
+      sockPath: join(dir, "s.sock"),
+      staticDir: join(dir, "static"),
+      tokenFile: tokenPath,
+    });
+    try {
+      const base = `http://127.0.0.1:${daemon.port}`;
+      assert.equal((await fetch(`${base}/`)).status, 401);
+      assert.equal((await fetch(`${base}/?t=secret-token`, { redirect: "manual" })).status, 302);
+    } finally {
+      await daemon.close();
+    }
+    await writeFile(tokenPath, "  \n");
+    await assert.rejects(
+      startDaemon({ port: 0, sockPath: join(dir, "empty.sock"), staticDir: join(dir, "static"), tokenFile: tokenPath }),
+      /empty/,
+    );
+    await assert.rejects(
+      startDaemon({ port: 0, sockPath: join(dir, "missing.sock"), staticDir: join(dir, "static"), tokenFile: join(dir, "absent") }),
+      /token file/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("daemon creates a private socket dir, chmods the socket, and replaces stale files", async () => {
+  const dir = await mkdtemp(join(process.cwd(), ".pi-webchat-test-"));
+  try {
+    const sockDir = join(dir, "state", "pi-webchat");
+    const sockPath = join(sockDir, "agent.sock");
+    const daemon = await startDaemon({ port: 0, sockPath, staticDir: join(dir, "static"), noToken: true });
+    try {
+      assert.equal((await stat(sockDir)).mode & 0o777, 0o700);
+      assert.equal((await stat(sockPath)).mode & 0o777, 0o600);
+      await assert.rejects(
+        startDaemon({ port: 0, sockPath, staticDir: join(dir, "static"), noToken: true }),
+        /already listening/,
+      );
+      assert.ok((await stat(sockPath)).isSocket());
+    } finally {
+      await daemon.close();
+    }
+    await assert.rejects(stat(sockPath), { code: "ENOENT" });
+
+    const staleDir = join(dir, "stale");
+    const stalePath = join(staleDir, "agent.sock");
+    await mkdir(staleDir, { recursive: true });
+    await writeFile(stalePath, "stale");
+    const second = await startDaemon({ port: 0, sockPath: stalePath, staticDir: join(dir, "static"), noToken: true });
+    try {
+      const extension = await fakeExtension(stalePath);
+      extension.socket.destroy();
+    } finally {
+      await second.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("hub caps messages and truncates large fields", () => {
+  const hub = createHub();
+  hub.ensure("s");
+  for (let index = 0; index < MAX_MESSAGES_PER_SESSION + 5; index += 1) {
+    hub.applyEvent("s", { t: "message", message: { role: "user", content: index === 0 ? "x".repeat(MAX_FIELD_CHARS + 100) : "ok" } });
+  }
+  const state = hub.sessions.get("s")!;
+  assert.equal(state.messages.length, MAX_MESSAGES_PER_SESSION);
+  assert.ok(state.messages.every((message) => typeof message.content !== "string" || message.content.length <= MAX_FIELD_CHARS));
+});

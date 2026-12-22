@@ -1,0 +1,1826 @@
+module PiWebchat.App exposing
+    ( Model
+    , Msg(..)
+    , Flags
+    , init
+    , update
+    , view
+    , subscriptions
+    )
+
+{-| Browser application state and behavior.
+
+# Application
+
+@docs Model, Msg, Flags, init, update, view, subscriptions
+
+-}
+
+import Browser.Dom
+import Html exposing (Html, aside, button, div, h2, header, li, main_, nav, span, text, ul)
+import Html.Attributes exposing (attribute, class, classList, disabled, id, style, title)
+import Html.Events exposing (onClick)
+import Html.Lazy exposing (lazy4)
+import Http
+import Json.Decode as Decode
+import Url
+import PiWebchat.Approvals as Approvals
+import PiWebchat.Composer as Composer
+import PiWebchat.Protocol as Protocol exposing (SessionMeta, SessionStatus(..))
+import PiWebchat.Session as Session
+import PiWebchat.Tasks as Tasks
+import PiWebchat.Transcript as Transcript
+import Task
+import Time
+
+
+{-| A session event held while the selected snapshot is in flight.
+-}
+type alias BufferedEvent =
+    { seq : Maybe Int
+    , sessionId : Maybe String
+    , event : Protocol.ServerEvent
+    }
+
+
+{-| The selected session and application chrome state.
+-}
+type alias Model =
+    { current : Maybe Session.Session
+    , sessions : List SessionMeta
+    , composer : Composer.Model
+    , thinkingExpanded : Bool
+    , toolsExpanded : Bool
+    , drawerOpen : Bool
+    , taskDrawer : Tasks.Model
+    , approvals : Approvals.Model
+    , notice : Maybe Notice
+    , preferredSession : Maybe String
+    , loadingSession : Maybe String
+    , failedSessions : List String
+    , collapsedRoots : List String
+    , eventBuffer : List BufferedEvent
+    , lastSeq : Int
+    }
+
+
+{-| Flags supplied by the HTML shell.
+-}
+type alias Flags =
+    { sessionId : Maybe String }
+
+
+type alias Notice =
+    { level : Protocol.NoticeLevel
+    , text : String
+    }
+
+
+{-| Application messages, including the SSE port payload.
+-}
+type Msg
+    = ServerEvent Decode.Value
+    | StreamOpened
+    | SelectSession String
+    | ToggleDrawer
+    | ToggleRoot String
+    | ToggleThinking
+    | ToggleTools
+    | TasksMsg Tasks.Msg
+    | ApprovalsMsg Approvals.Msg
+    | JumpTo String
+    | NoOp
+    | DismissNotice
+    | ComposerMsg Composer.Msg
+    | SnapshotLoaded String Protocol.Snapshot
+    | SnapshotFailed String String
+    | CommandSent
+    | CommandFailed String
+
+
+{-| Start with no selection and optionally request the URL session. -}
+init : Flags -> ( Model, Cmd Msg )
+init flags =
+    let
+        model =
+            { current = Nothing
+            , sessions = []
+            , composer = Composer.init
+            , thinkingExpanded = False
+            , toolsExpanded = False
+            , drawerOpen = False
+            , taskDrawer = Tasks.init
+            , approvals = Approvals.init
+            , notice = Nothing
+            , preferredSession = flags.sessionId
+            , loadingSession = Nothing
+            , failedSessions = []
+            , collapsedRoots = []
+            , eventBuffer = []
+            , lastSeq = 0
+            }
+
+        ( selected, cmd ) =
+            ensureSelection model
+    in
+    ( selected, Cmd.batch [ cmd, Task.perform (ApprovalsMsg << Approvals.SetZone) Time.here ] )
+
+
+{-| Reduce one application message. -}
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        ServerEvent value ->
+            case Approvals.decodeEvent value of
+                Just prompts ->
+                    ( { model | approvals = Approvals.setPrompts prompts model.approvals }, Cmd.none )
+
+                Nothing ->
+                    case Protocol.decodeServerEvent value of
+                        Ok event ->
+                            handleServerEvent event model
+
+                        Err _ ->
+                            ( model, Cmd.none )
+
+        ApprovalsMsg approvalsMsg ->
+            let
+                ( approvals, cmd ) =
+                    Approvals.update approvalsMsg model.approvals
+            in
+            ( { model | approvals = approvals }, Cmd.map ApprovalsMsg cmd )
+
+        JumpTo elementId ->
+            ( model
+            , Browser.Dom.getElement elementId
+                |> Task.andThen (\found -> Browser.Dom.setViewport 0 (found.element.y - found.viewport.height / 3))
+                |> Task.attempt (\_ -> NoOp)
+            )
+
+        NoOp ->
+            ( model, Cmd.none )
+
+        StreamOpened ->
+            case model.current of
+                Just session ->
+                    resyncSession (Session.id session) model
+
+                Nothing ->
+                    ensureSelection model
+
+        SelectSession id ->
+            selectSession id model
+
+        ToggleRoot id ->
+            ( { model
+                | collapsedRoots =
+                    if List.member id model.collapsedRoots then
+                        List.filter (\rootId -> rootId /= id) model.collapsedRoots
+
+                    else
+                        id :: model.collapsedRoots
+              }
+            , Cmd.none
+            )
+
+        ToggleDrawer ->
+            let
+                opening =
+                    not model.drawerOpen
+
+                taskDrawer =
+                    if opening then
+                        Tasks.update Tasks.CloseDrawer model.taskDrawer
+
+                    else
+                        model.taskDrawer
+            in
+            ( { model | drawerOpen = opening, taskDrawer = taskDrawer }, Cmd.none )
+
+        TasksMsg taskMsg ->
+            let
+                taskDrawer =
+                    Tasks.update taskMsg model.taskDrawer
+            in
+            ( { model
+                | taskDrawer = taskDrawer
+                , drawerOpen =
+                    if Tasks.isOpen taskDrawer then
+                        False
+
+                    else
+                        model.drawerOpen
+              }
+            , Cmd.none
+            )
+
+        ToggleThinking ->
+            ( { model | thinkingExpanded = not model.thinkingExpanded }, Cmd.none )
+
+        ToggleTools ->
+            ( { model | toolsExpanded = not model.toolsExpanded }, Cmd.none )
+
+        DismissNotice ->
+            ( { model | notice = Nothing }, Cmd.none )
+
+        ComposerMsg composerMsg ->
+            updateComposer composerMsg model
+
+        SnapshotLoaded id snapshot ->
+            snapshotLoaded id snapshot model
+
+        SnapshotFailed id err ->
+            snapshotFailed id err model
+
+        CommandSent ->
+            ( model, Cmd.none )
+
+        CommandFailed err ->
+            ( setNotice Protocol.NoticeError err model, Cmd.none )
+
+
+{-| The HTML shell owns the port; approvals add a clock while prompts are pending.
+-}
+subscriptions : Model -> Sub Msg
+subscriptions model =
+    Sub.map ApprovalsMsg (Approvals.subscriptions model.approvals)
+
+
+ensureSelection : Model -> ( Model, Cmd Msg )
+ensureSelection model =
+    case model.current of
+        Just _ ->
+            ( model, Cmd.none )
+
+        Nothing ->
+            case model.loadingSession of
+                Just _ ->
+                    ( model, Cmd.none )
+
+                Nothing ->
+                    case autoSelection model of
+                        Just id ->
+                            startSnapshot id model
+
+                        Nothing ->
+                            ( model, Cmd.none )
+
+
+autoSelection : Model -> Maybe String
+autoSelection model =
+    case model.preferredSession of
+        Just id ->
+            if List.member id model.failedSessions then
+                firstSelectable model
+
+            else
+                case findMeta id model.sessions of
+                    Just meta ->
+                        if isSubsession meta then
+                            firstSelectable model
+
+                        else
+                            Just meta.id
+
+                    Nothing ->
+                        Just id
+
+        Nothing ->
+            firstSelectable model
+
+
+firstSelectable : Model -> Maybe String
+firstSelectable model =
+    model.sessions
+        |> List.filter (\meta -> canAutoSelect meta && not (List.member meta.id model.failedSessions))
+        |> sortSessions
+        |> List.head
+        |> Maybe.map (\meta -> meta.id)
+
+
+canAutoSelect : SessionMeta -> Bool
+canAutoSelect meta =
+    not (isSubsession meta) && meta.controllable && (meta.status == Idle || meta.status == Running)
+
+
+isSubsession : SessionMeta -> Bool
+isSubsession meta =
+    meta.parentId /= Nothing || meta.agentId /= Nothing
+
+
+canControl : SessionMeta -> Bool
+canControl meta =
+    meta.controllable && not (isUnavailable meta.status)
+
+
+noCapabilities : Protocol.SessionCapabilities
+noCapabilities =
+    { prompt = False
+    , steer = False
+    , followUp = False
+    , abort = False
+    , compact = False
+    , newSession = False
+    , model = False
+    , thinking = False
+    }
+
+
+effectiveCapabilities : SessionMeta -> Protocol.SessionCapabilities
+effectiveCapabilities meta =
+    if canControl meta then
+        meta.capabilities
+
+    else
+        noCapabilities
+
+
+isUnavailable : SessionStatus -> Bool
+isUnavailable status =
+    status == Offline || status == Ended
+
+
+startSnapshot : String -> Model -> ( Model, Cmd Msg )
+startSnapshot id model =
+    ( { model
+        | loadingSession = Just id
+        , eventBuffer = []
+        , lastSeq = 0
+      }
+    , snapshotRequest id
+    )
+
+
+resyncSession : String -> Model -> ( Model, Cmd Msg )
+resyncSession id model =
+    ( { model
+        | loadingSession = Just id
+        , eventBuffer = []
+        , lastSeq = 0
+      }
+    , snapshotRequest id
+    )
+
+
+selectSession : String -> Model -> ( Model, Cmd Msg )
+selectSession id model =
+    let
+        cleared =
+            { model
+                | current = Nothing
+                , preferredSession = Nothing
+                , failedSessions = List.filter (\failedId -> failedId /= id) model.failedSessions
+                , drawerOpen = False
+                , taskDrawer = Tasks.init
+                , notice = Nothing
+                , collapsedRoots = model.collapsedRoots
+            }
+    in
+    startSnapshot id cleared
+
+
+snapshotRequest : String -> Cmd Msg
+snapshotRequest id =
+    Http.get
+        { url = "/api/snapshot?session=" ++ Url.percentEncode id
+        , expect =
+            Http.expectStringResponse
+                (\result ->
+                    case result of
+                        Ok snapshot ->
+                            SnapshotLoaded id snapshot
+
+                        Err err ->
+                            SnapshotFailed id err
+                )
+                snapshotResult
+        }
+
+
+snapshotResult : Http.Response String -> Result String Protocol.Snapshot
+snapshotResult response =
+    case response of
+        Http.GoodStatus_ _ body ->
+            decodeSnapshotBody body
+
+        Http.BadStatus_ metadata body ->
+            Err (responseError body ("Snapshot request failed (HTTP " ++ String.fromInt metadata.statusCode ++ ")."))
+
+        Http.BadUrl_ url ->
+            Err ("Invalid snapshot URL: " ++ url)
+
+        Http.Timeout_ ->
+            Err "Snapshot request timed out."
+
+        Http.NetworkError_ ->
+            Err "Could not reach the server."
+
+
+decodeSnapshotBody : String -> Result String Protocol.Snapshot
+decodeSnapshotBody body =
+    Decode.decodeString Decode.value body
+        |> Result.mapError Decode.errorToString
+        |> Result.andThen Protocol.decodeSnapshot
+
+
+commandRequest : Protocol.Command -> Cmd Msg
+commandRequest cmd =
+    Http.post
+        { url = "/api/command"
+        , body = Http.jsonBody (Protocol.encodeCommand cmd)
+        , expect =
+            Http.expectStringResponse
+                (\result ->
+                    case result of
+                        Ok _ ->
+                            CommandSent
+
+                        Err err ->
+                            CommandFailed err
+                )
+                commandResult
+        }
+
+
+commandResult : Http.Response String -> Result String ()
+commandResult response =
+    case response of
+        Http.GoodStatus_ _ body ->
+            case Decode.decodeString commandResponseDecoder body of
+                Ok (Just err) ->
+                    Err err
+
+                Ok Nothing ->
+                    Ok ()
+
+                Err err ->
+                    Err (Decode.errorToString err)
+
+        Http.BadStatus_ metadata body ->
+            Err (responseError body ("Command failed (HTTP " ++ String.fromInt metadata.statusCode ++ ")."))
+
+        Http.BadUrl_ url ->
+            Err ("Invalid command URL: " ++ url)
+
+        Http.Timeout_ ->
+            Err "Command request timed out."
+
+        Http.NetworkError_ ->
+            Err "Could not reach the server."
+
+
+commandResponseDecoder : Decode.Decoder (Maybe String)
+commandResponseDecoder =
+    Decode.map2
+        (\ok err ->
+            if ok then
+                Nothing
+
+            else
+                Just (Maybe.withDefault "Command failed." err)
+        )
+        (Decode.field "ok" Decode.bool)
+        (Decode.maybe (Decode.field "error" Decode.string))
+
+
+responseError : String -> String -> String
+responseError body fallback =
+    case Decode.decodeString (Decode.field "error" Decode.string) body of
+        Ok message ->
+            message
+
+        Err _ ->
+            fallback
+
+
+updateComposer : Composer.Msg -> Model -> ( Model, Cmd Msg )
+updateComposer msg model =
+    case msg of
+        Composer.DraftChanged draft ->
+            ( { model | composer = { draft = draft } }, Cmd.none )
+
+        Composer.Prompt mode ->
+            sendPrompt mode model
+
+        Composer.Abort ->
+            sendAction Protocol.Abort model
+
+        Composer.Compact ->
+            sendAction (Protocol.Compact Nothing) model
+
+        Composer.ClearQueue ->
+            sendAction Protocol.ClearQueue model
+
+        Composer.New ->
+            sendAction Protocol.New model
+
+        Composer.ModelChanged modelName ->
+            sendAction (Protocol.SetModel modelName) model
+
+        Composer.ThinkingChanged level ->
+            sendAction (Protocol.SetThinking level) model
+
+        Composer.NoOp ->
+            ( model, Cmd.none )
+
+
+sendPrompt : Maybe String -> Model -> ( Model, Cmd Msg )
+sendPrompt mode model =
+    case model.current of
+        Nothing ->
+            ( setNotice Protocol.NoticeError "Select a session first." model, Cmd.none )
+
+        Just session ->
+            let
+                draft =
+                    model.composer.draft
+            in
+            if String.trim draft == "" then
+                ( model, Cmd.none )
+
+            else
+                let
+                    routingMode =
+                        case ( mode, (Session.meta session).status ) of
+                            ( Nothing, Running ) ->
+                                Just "steer"
+
+                            _ ->
+                                mode
+
+                    cmd =
+                        Protocol.command (Session.id session) (Protocol.Prompt draft routingMode)
+                in
+                ( { model | composer = Composer.init }, commandRequest cmd )
+
+
+sendAction : Protocol.CommandAction -> Model -> ( Model, Cmd Msg )
+sendAction action model =
+    case model.current of
+        Nothing ->
+            ( setNotice Protocol.NoticeError "Select a session first." model, Cmd.none )
+
+        Just session ->
+            let
+                cmd =
+                    Protocol.command (Session.id session) action
+            in
+            ( model, commandRequest cmd )
+
+
+handleServerEvent : Protocol.ServerEvent -> Model -> ( Model, Cmd Msg )
+handleServerEvent event model =
+    case event of
+        Protocol.Sequenced seq inner ->
+            handleSequenced (Just seq) inner model
+
+        _ ->
+            handleSequenced Nothing event model
+
+
+handleSequenced : Maybe Int -> Protocol.ServerEvent -> Model -> ( Model, Cmd Msg )
+handleSequenced maybeSeq event model =
+    let
+        sessionId =
+            eventSessionId event
+
+        buffering =
+            case ( model.loadingSession, sessionId ) of
+                ( Just loading, Just targetId ) ->
+                    loading == targetId && isBufferable event
+
+                _ ->
+                    False
+
+        stale =
+            case ( maybeSeq, sessionId, model.loadingSession ) of
+                ( Just seq, Just targetId, Nothing ) ->
+                    case model.current of
+                        Just session ->
+                            Session.id session == targetId && seq <= model.lastSeq
+
+                        Nothing ->
+                            False
+
+                _ ->
+                    False
+    in
+    if buffering then
+        let
+            entry =
+                { seq = maybeSeq
+                , sessionId = sessionId
+                , event = event
+                }
+        in
+        ( { model | eventBuffer = capBuffer (model.eventBuffer ++ [ entry ]) }, Cmd.none )
+
+    else if stale then
+        ( model, Cmd.none )
+
+    else
+        let
+            ( updated, cmd ) =
+                dispatchServerEvent event model
+
+            advanced =
+                advanceSeq maybeSeq sessionId updated
+        in
+        ( advanced, cmd )
+
+
+dispatchServerEvent : Protocol.ServerEvent -> Model -> ( Model, Cmd Msg )
+dispatchServerEvent event model =
+    case event of
+        Protocol.Sessions metas ->
+            sessionsEvent metas model
+
+        Protocol.Meta id meta ->
+            metaEvent id meta model
+
+        Protocol.Message id _ ->
+            ( applyEvent id event model, Cmd.none )
+
+        Protocol.Partial id _ ->
+            ( applyEvent id event model, Cmd.none )
+
+        Protocol.Delta id _ _ _ ->
+            ( applyEvent id event model, Cmd.none )
+
+        Protocol.Tool id _ ->
+            ( applyEvent id event model, Cmd.none )
+
+        Protocol.Tasks id _ ->
+            ( applyEvent id event model, Cmd.none )
+
+        Protocol.Queue id _ ->
+            ( applyEvent id event model, Cmd.none )
+
+        Protocol.Notice id level noticeText ->
+            let
+                updated =
+                    applyEvent id event model
+            in
+            if isCurrent id model then
+                ( setNotice level noticeText updated, Cmd.none )
+
+            else
+                ( model, Cmd.none )
+
+        Protocol.Removed id ->
+            removedEvent id model
+
+        Protocol.Sequenced _ inner ->
+            dispatchServerEvent inner model
+
+        Protocol.Ignored ->
+            ( model, Cmd.none )
+
+
+eventSessionId : Protocol.ServerEvent -> Maybe String
+eventSessionId event =
+    case event of
+        Protocol.Meta id _ ->
+            Just id
+
+        Protocol.Message id _ ->
+            Just id
+
+        Protocol.Partial id _ ->
+            Just id
+
+        Protocol.Delta id _ _ _ ->
+            Just id
+
+        Protocol.Tool id _ ->
+            Just id
+
+        Protocol.Tasks id _ ->
+            Just id
+
+        Protocol.Queue id _ ->
+            Just id
+
+        Protocol.Notice id _ _ ->
+            Just id
+
+        Protocol.Removed id ->
+            Just id
+
+        Protocol.Sequenced _ inner ->
+            eventSessionId inner
+
+        Protocol.Sessions _ ->
+            Nothing
+
+        Protocol.Ignored ->
+            Nothing
+
+
+isBufferable : Protocol.ServerEvent -> Bool
+isBufferable event =
+    case event of
+        Protocol.Sessions _ ->
+            False
+
+        Protocol.Ignored ->
+            False
+
+        Protocol.Sequenced _ inner ->
+            isBufferable inner
+
+        _ ->
+            True
+
+
+advanceSeq : Maybe Int -> Maybe String -> Model -> Model
+advanceSeq maybeSeq sessionId model =
+    case ( maybeSeq, sessionId, model.current ) of
+        ( Just seq, Just targetId, Just session ) ->
+            if Session.id session == targetId then
+                { model | lastSeq = max model.lastSeq seq }
+
+            else
+                model
+
+        _ ->
+            model
+
+
+capBuffer : List BufferedEvent -> List BufferedEvent
+capBuffer buffered =
+    if List.length buffered > 1000 then
+        List.drop (List.length buffered - 1000) buffered
+
+    else
+        buffered
+
+
+applyEvent : String -> Protocol.ServerEvent -> Model -> Model
+applyEvent id event model =
+    case model.current of
+        Just session ->
+            if Session.id session == id then
+                { model | current = Just (Session.apply event session) }
+
+            else
+                model
+
+        Nothing ->
+            model
+
+
+isCurrent : String -> Model -> Bool
+isCurrent id model =
+    case model.current of
+        Just session ->
+            Session.id session == id
+
+        Nothing ->
+            False
+
+
+metaEvent : String -> SessionMeta -> Model -> ( Model, Cmd Msg )
+metaEvent id meta model =
+    let
+        current =
+            case model.current of
+                Just session ->
+                    if Session.id session == id then
+                        let
+                            applied =
+                                Session.apply (Protocol.Meta id meta) session
+                        in
+                        Just (Session.setMeta meta applied)
+
+                    else
+                        Just session
+
+                Nothing ->
+                    Nothing
+
+        notice =
+            if isCurrent id model && isUnavailable meta.status then
+                Just
+                    { level = Protocol.NoticeWarning
+                    , text = sessionName meta ++ " is offline; snapshot retained."
+                    }
+
+            else
+                model.notice
+    in
+    ensureSelection { model | sessions = upsertMeta meta model.sessions, current = current, notice = notice }
+
+
+sessionsEvent : List SessionMeta -> Model -> ( Model, Cmd Msg )
+sessionsEvent metas model =
+    let
+        current =
+            case model.current of
+                Just session ->
+                    let
+                        id =
+                            Session.id session
+
+                        applied =
+                            Session.apply (Protocol.Sessions metas) session
+                    in
+                    case findMeta id metas of
+                        Just meta ->
+                            Just (Session.setMeta meta applied)
+
+                        Nothing ->
+                            let
+                                meta =
+                                    Session.meta applied
+                            in
+                            Just (Session.setMeta { meta | status = Offline } applied)
+
+                Nothing ->
+                    Nothing
+    in
+    ensureSelection { model | sessions = metas, current = current, notice = sessionsNotice metas model }
+
+
+sessionsNotice : List SessionMeta -> Model -> Maybe Notice
+sessionsNotice metas model =
+    case model.current of
+        Nothing ->
+            model.notice
+
+        Just session ->
+            let
+                snapshotMeta =
+                    Session.meta session
+
+                id =
+                    Session.id session
+            in
+            case findMeta id metas of
+                Nothing ->
+                    Just
+                        { level = Protocol.NoticeWarning
+                        , text = sessionName snapshotMeta ++ " was removed; snapshot retained."
+                        }
+
+                Just meta ->
+                    if isUnavailable meta.status then
+                        Just
+                            { level = Protocol.NoticeWarning
+                            , text = sessionName meta ++ " is offline; snapshot retained."
+                            }
+
+                    else
+                        model.notice
+
+
+removedEvent : String -> Model -> ( Model, Cmd Msg )
+removedEvent id model =
+    let
+        current =
+            case model.current of
+                Just session ->
+                    if Session.id session == id then
+                        let
+                            applied =
+                                Session.apply (Protocol.Removed id) session
+
+                            meta =
+                                Session.meta applied
+                        in
+                        Just (Session.setMeta { meta | status = Offline } applied)
+
+                    else
+                        Just session
+
+                Nothing ->
+                    Nothing
+
+        notice =
+            if isCurrent id model then
+                case model.current of
+                    Just session ->
+                        Just
+                            { level = Protocol.NoticeWarning
+                            , text = sessionName (Session.meta session) ++ " was removed; snapshot retained."
+                            }
+
+                    Nothing ->
+                        model.notice
+
+            else
+                model.notice
+    in
+    ensureSelection
+        { model
+            | sessions = removeMeta id model.sessions
+            , current = current
+            , notice = notice
+        }
+
+
+snapshotLoaded : String -> Protocol.Snapshot -> Model -> ( Model, Cmd Msg )
+snapshotLoaded id snapshot model =
+    if model.loadingSession == Just id then
+        let
+            session =
+                Session.fromSnapshot snapshot
+
+            meta =
+                Session.meta session
+
+            buffered =
+                replayEvents id snapshot.seq model.eventBuffer
+
+            base =
+                { model
+                    | current = Just session
+                    , sessions = upsertMeta meta model.sessions
+                    , loadingSession = Nothing
+                    , preferredSession = Nothing
+                    , failedSessions = List.filter (\failedId -> failedId /= id) model.failedSessions
+                    , notice = Nothing
+                    , eventBuffer = []
+                    , lastSeq = snapshot.seq
+                  }
+
+            replayed =
+                List.foldl
+                    (\entry currentModel ->
+                        Tuple.first (handleSequenced entry.seq entry.event currentModel)
+                    )
+                    base
+                    buffered
+        in
+        ( replayed, Cmd.none )
+
+    else
+        ( model, Cmd.none )
+
+
+replayEvents : String -> Int -> List BufferedEvent -> List BufferedEvent
+replayEvents id snapshotSeq buffered =
+    buffered
+        |> List.filter
+            (\entry ->
+                entry.sessionId
+                    == Just id
+                    && (case entry.seq of
+                            Just seq ->
+                                seq > snapshotSeq
+
+                            Nothing ->
+                                True
+                       )
+            )
+        |> List.sortWith
+            (\left right ->
+                compare (entrySeqKey left) (entrySeqKey right)
+            )
+
+
+entrySeqKey : BufferedEvent -> Int
+entrySeqKey entry =
+    Maybe.withDefault -1 entry.seq
+
+
+snapshotFailed : String -> String -> Model -> ( Model, Cmd Msg )
+snapshotFailed id err model =
+    if model.loadingSession == Just id then
+        let
+            failedSessions =
+                if List.member id model.failedSessions then
+                    model.failedSessions
+
+                else
+                    id :: model.failedSessions
+
+            updated =
+                { model
+                    | loadingSession = Nothing
+                    , preferredSession = Nothing
+                    , failedSessions = failedSessions
+                    , eventBuffer = []
+                    , lastSeq = 0
+                    , notice =
+                        Just
+                            { level = Protocol.NoticeError
+                            , text = "Could not load session: " ++ err
+                            }
+                }
+        in
+        ensureSelection updated
+
+    else
+        ( model, Cmd.none )
+
+
+setNotice : Protocol.NoticeLevel -> String -> Model -> Model
+setNotice level noticeText model =
+    { model | notice = Just { level = level, text = noticeText } }
+
+
+findMeta : String -> List SessionMeta -> Maybe SessionMeta
+findMeta id metas =
+    metas
+        |> List.filter (\meta -> meta.id == id)
+        |> List.head
+
+
+upsertMeta : SessionMeta -> List SessionMeta -> List SessionMeta
+upsertMeta meta metas =
+    if List.any (\item -> item.id == meta.id) metas then
+        List.map (\item -> if item.id == meta.id then meta else item) metas
+
+    else
+        meta :: metas
+
+
+removeMeta : String -> List SessionMeta -> List SessionMeta
+removeMeta id metas =
+    List.filter (\meta -> meta.id /= id) metas
+
+
+currentMeta : Model -> Maybe SessionMeta
+currentMeta model =
+    case model.current of
+        Just session ->
+            Just (Session.meta session)
+
+        Nothing ->
+            Nothing
+
+
+currentTasks : Model -> List Protocol.Task
+currentTasks model =
+    case model.current of
+        Just session ->
+            Session.tasks session
+
+        Nothing ->
+            []
+
+
+taskButtonLabel : Model -> String
+taskButtonLabel model =
+    let
+        count =
+            List.length (currentTasks model)
+    in
+    if count > 0 then
+        "Tasks (" ++ String.fromInt count ++ ")"
+
+    else
+        "Tasks"
+
+
+{-| Render the application shell. -}
+view : Model -> Html Msg
+view model =
+    div [ class "app" ]
+        [ viewHeader model
+        , viewNotice model.notice
+        , div [ class "workspace" ]
+            [ viewDrawer model
+            , Html.map TasksMsg (Tasks.view model.taskDrawer (currentTasks model))
+            , main_ [ class "main" ]
+                [ viewBreadcrumb model
+                , case model.current of
+                    Just session ->
+                        lazy4 viewTranscript model.thinkingExpanded model.toolsExpanded model.approvals session
+
+                    Nothing ->
+                        viewEmpty model
+                ]
+            ]
+        , viewPendingBar model
+        , viewComposer model
+        ]
+
+
+viewTranscript : Bool -> Bool -> Approvals.Model -> Session.Session -> Html Msg
+viewTranscript thinkingExpanded toolsExpanded approvals session =
+    let
+        records =
+            Session.messages session
+                |> List.filterMap
+                    (\message ->
+                        case message of
+                            Protocol.ApprovalRecordMessage record ->
+                                Just record
+
+                            _ ->
+                                Nothing
+                    )
+
+        feed =
+            Approvals.feed approvals (Session.id session) records
+    in
+    Transcript.view thinkingExpanded
+        toolsExpanded
+        { record = feed.record >> Html.map ApprovalsMsg
+        , unrecorded = List.map (Tuple.mapSecond (Html.map ApprovalsMsg)) feed.unrecorded
+        }
+        session
+
+
+{-| Points at pending prompts the reader cannot see: one in this feed but
+scrolled away (the shell's script reveals the jump only then), or one in
+another session.
+-}
+viewPendingBar : Model -> Html Msg
+viewPendingBar model =
+    let
+        currentId =
+            Maybe.map Session.id model.current
+
+        here =
+            currentId |> Maybe.andThen (Approvals.firstPendingIn model.approvals)
+
+        elsewhere =
+            Approvals.pendingSessions model.approvals
+                |> List.filter (\sessionId -> Just sessionId /= currentId)
+
+        nameOf sessionId =
+            findMeta sessionId model.sessions
+                |> Maybe.map sessionName
+                |> Maybe.withDefault sessionId
+    in
+    if here == Nothing && List.isEmpty elsewhere then
+        text ""
+
+    else
+        div [ class "approval-pending-bar", attribute "aria-label" "Pending approvals" ]
+            (List.filterMap identity
+                [ Maybe.map
+                    (\cardId ->
+                        button
+                            [ class "button approval-jump"
+                            , attribute "type" "button"
+                            , onClick (JumpTo cardId)
+                            ]
+                            [ text "Pending approval" ]
+                    )
+                    here
+                ]
+                ++ List.map
+                    (\sessionId ->
+                        button
+                            [ class "button approval-elsewhere"
+                            , attribute "type" "button"
+                            , onClick (SelectSession sessionId)
+                            ]
+                            [ text ("Approval pending in " ++ truncate 32 (nameOf sessionId) ++ " →") ]
+                    )
+                    (List.take 2 elsewhere)
+                ++ (if List.length elsewhere > 2 then
+                        [ span [ class "approval-elsewhere-more" ] [ text ("+" ++ String.fromInt (List.length elsewhere - 2) ++ " more") ] ]
+
+                    else
+                        []
+                   )
+            )
+
+
+viewHeader : Model -> Html Msg
+viewHeader model =
+    header [ class "app-header", id "app-header" ]
+        [ button
+            [ class "brand brand-sessions"
+            , onClick ToggleDrawer
+            , attribute "aria-expanded" (boolAttribute model.drawerOpen)
+            , attribute "aria-controls" "sessions-drawer"
+            , title "Sessions"
+            ]
+            [ span [ class "brand-mark" ] [ text "pi" ]
+            , case currentMeta model of
+                Just meta ->
+                    span [ class "session-heading" ]
+                        [ span [ class "session-name" ] [ text (sessionName meta) ]
+                        , span [ class "session-cwd", title (Maybe.withDefault "" meta.cwd) ]
+                            [ text (truncate 48 (Maybe.withDefault "" meta.cwd)) ]
+                        ]
+
+                Nothing ->
+                    span [ class "session-heading" ]
+                        [ span [ class "session-name" ] [ text "pi-webchat" ] ]
+            ]
+        , case currentMeta model of
+            Just meta ->
+                viewSessionMeta meta
+
+            Nothing ->
+                text ""
+        , nav [ class "header-actions" ] (headerButtons model)
+        ]
+
+
+viewBreadcrumb : Model -> Html Msg
+viewBreadcrumb model =
+    case currentMeta model of
+        Just meta ->
+            case meta.parentId of
+                Just parentId ->
+                    let
+                        parentName =
+                            case findMeta parentId model.sessions of
+                                Just parent ->
+                                    sessionName parent
+
+                                Nothing ->
+                                    parentId
+                    in
+                    nav [ class "session-breadcrumb", attribute "aria-label" "Session hierarchy" ]
+                        [ button
+                            [ class "button session-breadcrumb-parent"
+                            , attribute "type" "button"
+                            , onClick (SelectSession parentId)
+                            , attribute "aria-label" "Back to parent session"
+                            ]
+                            [ text ("← " ++ parentName) ]
+                        ]
+
+                Nothing ->
+                    text ""
+
+        Nothing ->
+            text ""
+
+
+viewSessionMeta : SessionMeta -> Html Msg
+viewSessionMeta meta =
+    div [ class "session-meta" ]
+        [ span [ class "meta-item model" ] [ text (Maybe.withDefault "No model" meta.model) ]
+        , span [ class "meta-item thinking" ] [ text (Maybe.withDefault "Thinking default" meta.thinkingLevel) ]
+        , case meta.agentStatus of
+            Just agentStatus ->
+                span [ class "meta-item agent-status" ]
+                    [ text
+                        ((Maybe.withDefault "agent" meta.agentType)
+                            ++ " · "
+                            ++ agentStatusLabel agentStatus
+                        )
+                    ]
+
+            Nothing ->
+                text ""
+        , statusBadge meta.status
+        , span [ class "meta-item usage" ]
+            [ text
+                ("Input "
+                    ++ String.fromInt meta.usage.input
+                    ++ " / Output "
+                    ++ String.fromInt meta.usage.output
+                    ++ " / Cost $"
+                    ++ formatCost meta.usage.cost
+                )
+            ]
+        , span [ class "meta-item context" ] [ text (contextLabel meta.contextPercent) ]
+        ]
+
+
+statusBadge : SessionStatus -> Html Msg
+statusBadge status =
+    span [ class ("status-badge status-" ++ statusClass status) ] [ text (statusLabel status) ]
+
+
+headerButtons : Model -> List (Html Msg)
+headerButtons model =
+    let
+        meta =
+            currentMeta model
+
+        capabilities =
+            case meta of
+                Just current ->
+                    effectiveCapabilities current
+
+                Nothing ->
+                    noCapabilities
+
+        running =
+            case meta of
+                Just current ->
+                    current.status == Running
+
+                Nothing ->
+                    False
+
+        actions =
+            List.filterMap identity
+                [ if capabilities.compact then
+                    Just
+                        (button
+                            [ class "button"
+                            , attribute "type" "button"
+                            , onClick (ComposerMsg Composer.Compact)
+                            ]
+                            [ text "Compact" ]
+                        )
+
+                  else
+                    Nothing
+                , if capabilities.newSession then
+                    Just
+                        (button
+                            [ class "button"
+                            , attribute "type" "button"
+                            , onClick (ComposerMsg Composer.New)
+                            ]
+                            [ text "New" ]
+                        )
+
+                  else
+                    Nothing
+                , if running && capabilities.abort then
+                    Just
+                        (button
+                            [ class "button danger"
+                            , attribute "type" "button"
+                            , onClick (ComposerMsg Composer.Abort)
+                            ]
+                            [ text "Abort" ]
+                        )
+
+                  else
+                    Nothing
+                ]
+    in
+    [ button
+        [ class "button"
+        , attribute "type" "button"
+        , onClick ToggleDrawer
+        , attribute "aria-expanded" (boolAttribute model.drawerOpen)
+        ]
+        (text "Sessions" :: viewElsewhereBadge model)
+    , button
+        [ class "button"
+        , attribute "type" "button"
+        , onClick (TasksMsg Tasks.ToggleDrawer)
+        , attribute "aria-expanded" (boolAttribute (Tasks.isOpen model.taskDrawer))
+        , attribute "aria-controls" "tasks-drawer"
+        ]
+        [ text (taskButtonLabel model) ]
+    , button
+        [ class "button"
+        , attribute "type" "button"
+        , onClick ToggleThinking
+        , attribute "aria-pressed" (boolAttribute model.thinkingExpanded)
+        ]
+        [ text (if model.thinkingExpanded then "Hide thinking" else "Show thinking") ]
+    , button
+        [ class "button"
+        , attribute "type" "button"
+        , onClick ToggleTools
+        , attribute "aria-pressed" (boolAttribute model.toolsExpanded)
+        ]
+        [ text (if model.toolsExpanded then "Hide tool output" else "Show tool output") ]
+    ]
+        ++ actions
+
+
+viewElsewhereBadge : Model -> List (Html Msg)
+viewElsewhereBadge model =
+    let
+        others =
+            Approvals.pendingSessions model.approvals
+                |> List.filter (\sessionId -> Just sessionId /= Maybe.map Session.id model.current)
+                |> List.length
+    in
+    if others > 0 then
+        [ span [ class "approval-badge", title "Key approvals pending in other sessions" ] [ text (String.fromInt others) ] ]
+
+    else
+        []
+
+
+viewDrawer : Model -> Html Msg
+viewDrawer model =
+    let
+        rows =
+            sessionRows model.collapsedRoots model.sessions
+    in
+    div [ class "drawer-layer" ]
+        [ if model.drawerOpen then
+            button
+                [ class "drawer-backdrop"
+                , attribute "type" "button"
+                , onClick ToggleDrawer
+                , attribute "aria-label" "Close sessions"
+                ]
+                []
+
+          else
+            text ""
+        , aside
+            [ classList [ ( "session-drawer", True ), ( "open", model.drawerOpen ) ], id "sessions-drawer" ]
+            [ div [ class "drawer-header" ]
+                [ span [ class "drawer-title" ] [ text "Sessions" ]
+                , button
+                    [ class "button"
+                    , attribute "type" "button"
+                    , onClick ToggleDrawer
+                    ]
+                    [ text "Close" ]
+                ]
+            , ul [ class "session-list" ]
+                (List.map (sessionRow model.approvals model.current model.collapsedRoots) rows)
+            , if List.isEmpty model.sessions then
+                div [ class "drawer-empty" ] [ text "No sessions yet." ]
+
+              else
+                text ""
+            ]
+        ]
+
+
+sessionRows : List String -> List SessionMeta -> List ( SessionMeta, Int, Bool )
+sessionRows collapsed sessions =
+    let
+        roots =
+            sessions
+                |> List.filter (\meta -> not (hasKnownParent meta sessions))
+                |> sortSessions
+    in
+    collectSessionRows collapsed sessions [] 0 roots
+
+
+hasKnownParent : SessionMeta -> List SessionMeta -> Bool
+hasKnownParent meta sessions =
+    case meta.parentId of
+        Just parentId ->
+            List.any (\candidate -> candidate.id == parentId) sessions
+
+        Nothing ->
+            False
+
+
+childrenOf : String -> List SessionMeta -> List SessionMeta
+childrenOf parentId sessions =
+    sessions
+        |> List.filter (\meta -> meta.parentId == Just parentId)
+        |> sortSessions
+
+
+collectSessionRows : List String -> List SessionMeta -> List String -> Int -> List SessionMeta -> List ( SessionMeta, Int, Bool )
+collectSessionRows collapsed sessions visited depth metas =
+    List.concatMap
+        (\meta ->
+            let
+                children =
+                    childrenOf meta.id sessions
+                        |> List.filter (\child -> not (List.member child.id visited))
+
+                hasChildren =
+                    not (List.isEmpty children)
+
+                row =
+                    ( meta, depth, hasChildren )
+
+                nextVisited =
+                    meta.id :: visited
+            in
+            if hasChildren && not (List.member meta.id collapsed) then
+                row :: collectSessionRows collapsed sessions nextVisited (depth + 1) children
+
+            else
+                [ row ]
+        )
+        metas
+
+
+sortSessions : List SessionMeta -> List SessionMeta
+sortSessions metas =
+    List.sortWith compareSessions metas
+
+
+compareSessions : SessionMeta -> SessionMeta -> Order
+compareSessions left right =
+    case compareMaybeFloat left.order right.order of
+        EQ ->
+            case compareMaybeFloat left.startedAt right.startedAt of
+                EQ ->
+                    case compareMaybeFloat left.createdAt right.createdAt of
+                        EQ ->
+                            compare left.id right.id
+
+                        other ->
+                            other
+
+                other ->
+                    other
+
+        other ->
+            other
+
+
+compareMaybeFloat : Maybe Float -> Maybe Float -> Order
+compareMaybeFloat left right =
+    case ( left, right ) of
+        ( Just a, Just b ) ->
+            compare a b
+
+        ( Just _, Nothing ) ->
+            LT
+
+        ( Nothing, Just _ ) ->
+            GT
+
+        ( Nothing, Nothing ) ->
+            EQ
+
+
+sessionRow : Approvals.Model -> Maybe Session.Session -> List String -> ( SessionMeta, Int, Bool ) -> Html Msg
+sessionRow approvals current collapsed ( meta, depth, hasChildren ) =
+    let
+        pending =
+            Approvals.pendingIn approvals meta.id
+
+        selected =
+            case current of
+                Just session ->
+                    Session.id session == meta.id
+
+                Nothing ->
+                    False
+
+        isChild =
+            depth > 0
+
+        isCollapsed =
+            List.member meta.id collapsed
+    in
+    li
+        [ classList
+            [ ( "session-list-item", True )
+            , ( "session-child-item", isChild )
+            ]
+        ]
+        [ div [ class "session-row" ]
+            [ if hasChildren then
+                button
+                    [ class "session-collapse"
+                    , attribute "type" "button"
+                    , onClick (ToggleRoot meta.id)
+                    , attribute "aria-expanded" (boolAttribute (not isCollapsed))
+                    , attribute "aria-label"
+                        (if isCollapsed then
+                            "Expand " ++ sessionName meta
+
+                         else
+                            "Collapse " ++ sessionName meta
+                        )
+                    ]
+                    [ text
+                        (if isCollapsed then
+                            "▸"
+
+                         else
+                            "▾"
+                        )
+                    ]
+
+              else
+                span [ class "session-collapse-spacer" ] []
+            , button
+                [ classList
+                    [ ( "session-item", True )
+                    , ( "selected", selected )
+                    , ( "session-child", isChild )
+                    ]
+                , attribute "type" "button"
+                , style "margin-left" (String.fromInt (depth * 16) ++ "px")
+                , onClick (SelectSession meta.id)
+                ]
+                [ div [ class "session-item-top" ]
+                    [ span [ class ("status-dot status-" ++ statusClass meta.status) ] []
+                    , span [ class "session-item-name" ] [ text (sessionName meta) ]
+                    , if pending > 0 then
+                        span
+                            [ class "session-item-approvals"
+                            , title (String.fromInt pending ++ " pending key approval" ++ (if pending == 1 then "" else "s"))
+                            ]
+                            [ text ("🔑 " ++ String.fromInt pending) ]
+
+                      else
+                        text ""
+                    , span [ class "session-item-status" ] [ text (rowStatusLabel meta) ]
+                    ]
+                , viewAgentLine meta
+                , div [ class "session-item-cwd" ]
+                    [ text (truncate 36 (Maybe.withDefault "" meta.cwd)) ]
+                , div [ class "session-item-model" ]
+                    [ text (Maybe.withDefault "No model" meta.model) ]
+                ]
+            ]
+        ]
+
+
+viewAgentLine : SessionMeta -> Html Msg
+viewAgentLine meta =
+    case ( meta.agentType, meta.agentDescription ) of
+        ( Just agentType, Just description ) ->
+            div [ class "session-item-agent" ] [ text (agentType ++ " · " ++ description) ]
+
+        ( Just agentType, Nothing ) ->
+            div [ class "session-item-agent" ] [ text agentType ]
+
+        ( Nothing, Just description ) ->
+            div [ class "session-item-agent" ] [ text description ]
+
+        ( Nothing, Nothing ) ->
+            text ""
+
+
+rowStatusLabel : SessionMeta -> String
+rowStatusLabel meta =
+    case meta.agentStatus of
+        Just agentStatus ->
+            agentStatusLabel agentStatus
+
+        Nothing ->
+            statusLabel meta.status
+
+
+agentStatusLabel : Protocol.AgentStatus -> String
+agentStatusLabel status =
+    case status of
+        Protocol.AgentQueued ->
+            "queued"
+
+        Protocol.AgentRunning ->
+            "running"
+
+        Protocol.AgentCompleted ->
+            "completed"
+
+        Protocol.AgentFailed ->
+            "failed"
+
+        Protocol.AgentAborted ->
+            "aborted"
+
+        Protocol.AgentStopped ->
+            "stopped"
+
+        Protocol.AgentEnded ->
+            "ended"
+
+
+viewNotice : Maybe Notice -> Html Msg
+viewNotice maybeNotice =
+    case maybeNotice of
+        Nothing ->
+            div [ class "notice-slot" ] []
+
+        Just notice ->
+            div
+                [ class ("notice-bar notice-" ++ noticeClass notice.level)
+                , attribute "role" "alert"
+                ]
+                [ span [ class "notice-text" ] [ text notice.text ]
+                , button [ class "button notice-dismiss", onClick DismissNotice ] [ text "Dismiss" ]
+                ]
+
+
+viewEmpty : Model -> Html Msg
+viewEmpty model =
+    let
+        loading =
+            case model.loadingSession of
+                Just _ ->
+                    True
+
+                Nothing ->
+                    False
+    in
+    div [ class "empty-state" ]
+        [ div [ class "empty-title" ]
+            [ text (if loading then "Loading session…" else "No session selected") ]
+        , div [ class "empty-help" ] [ text "Open Sessions to choose a session." ]
+        , div [ class "messages" ] (List.map (Html.map ApprovalsMsg) (Approvals.unlinked model.approvals))
+        ]
+
+
+viewComposer : Model -> Html Msg
+viewComposer model =
+    case model.current of
+        Just session ->
+            let
+                meta =
+                    Session.meta session
+            in
+            Html.map ComposerMsg
+                (Composer.view
+                    { composer = model.composer
+                    , status = meta.status
+                    , models = meta.models
+                    , model = meta.model
+                    , thinkingLevels = meta.thinkingLevels
+                    , thinkingLevel = meta.thinkingLevel
+                    , capabilities = effectiveCapabilities meta
+                    , queue = Session.queue session
+                    }
+                )
+
+        Nothing ->
+            div [ class "composer composer-disabled" ]
+                [ div [ class "composer-inner" ] [ text "Select a session to compose a prompt." ] ]
+
+
+sessionName : SessionMeta -> String
+sessionName meta =
+    case meta.name of
+        Just name ->
+            if String.isEmpty name then
+                meta.id
+
+            else
+                name
+
+        Nothing ->
+            meta.id
+
+
+statusClass : SessionStatus -> String
+statusClass status =
+    case status of
+        Idle ->
+            "idle"
+
+        Running ->
+            "running"
+
+        WaitingUi ->
+            "waiting-ui"
+
+        Offline ->
+            "offline"
+
+        Ended ->
+            "ended"
+
+
+statusLabel : SessionStatus -> String
+statusLabel status =
+    case status of
+        Idle ->
+            "idle"
+
+        Running ->
+            "running"
+
+        WaitingUi ->
+            "waiting UI"
+
+        Offline ->
+            "offline"
+
+        Ended ->
+            "ended"
+
+
+noticeClass : Protocol.NoticeLevel -> String
+noticeClass level =
+    case level of
+        Protocol.NoticeInfo ->
+            "info"
+
+        Protocol.NoticeWarning ->
+            "warning"
+
+        Protocol.NoticeError ->
+            "error"
+
+
+boolAttribute : Bool -> String
+boolAttribute value =
+    if value then
+        "true"
+
+    else
+        "false"
+
+
+contextLabel : Maybe Float -> String
+contextLabel maybePercent =
+    case maybePercent of
+        Just percent ->
+            String.fromFloat percent ++ "%"
+
+        Nothing ->
+            "Context n/a"
+
+
+formatCost : Float -> String
+formatCost cost =
+    String.fromFloat (toFloat (round (cost * 100)) / 100)
+
+
+truncate : Int -> String -> String
+truncate limit value =
+    if String.length value > limit then
+        String.left (limit - 3) value ++ "..."
+
+    else
+        value

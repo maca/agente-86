@@ -1,0 +1,8 @@
+elm-stuff/
+.elm-home/
+node_modules/
+frontend/static/main.js
+*.html
+!frontend/static/index.html
+graft/
+PLAN.md

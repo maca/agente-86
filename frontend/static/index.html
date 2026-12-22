@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>pi-webchat</title>
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <div id="main"></div>
+    <div id="connection-status" class="connection-status" role="status">Connecting…</div>
+    <script src="main.js?v=3"></script>
+    <script>
+      (function () {
+        const params = new URLSearchParams(window.location.search);
+        const app = Elm.Main.init({
+          node: document.getElementById('main'),
+          flags: { sessionId: params.get('session') }
+        });
+        const status = document.getElementById('connection-status');
+        const es = new EventSource('/api/stream');
+
+        es.onopen = function () {
+          status.textContent = 'Connected';
+          status.classList.toggle('connection-lost', false);
+          app.ports.streamOpen.send('open');
+        };
+        es.onmessage = function (event) {
+          try {
+            app.ports.serverEvent.send(JSON.parse(event.data));
+          } catch (error) {
+            console.error('Could not decode server event', error);
+          }
+        };
+        es.onerror = function () {
+          status.textContent = 'Connection lost; retrying…';
+          status.classList.toggle('connection-lost', true);
+        };
+      }());
+    </script>
+    <script>
+      // Copy buttons name the element to copy; without a secure context the
+      // Clipboard API is absent, so the text is selected for a manual copy.
+      document.addEventListener('click', function (event) {
+        var button = event.target.closest && event.target.closest('[data-copy-target]');
+        if (!button) return;
+        var source = document.getElementById(button.getAttribute('data-copy-target'));
+        if (!source) return;
+        var select = function () {
+          var range = document.createRange();
+          range.selectNodeContents(source);
+          var selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        };
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(source.textContent).then(function () {
+            button.setAttribute('data-copied', '');
+            setTimeout(function () { button.removeAttribute('data-copied'); }, 1500);
+          }, select);
+        } else {
+          select();
+        }
+      });
+    </script>
+    <script>
+      // The jump to a pending approval shows only while every pending card in
+      // the feed is out of view, which Elm cannot observe; the attribute says
+      // which way it is. The composer's height places the bar above it.
+      (function () {
+        var queued = false;
+        function check() {
+          queued = false;
+          var composer = document.querySelector('.composer');
+          var bottom = composer ? composer.getBoundingClientRect().top : window.innerHeight;
+          document.body.style.setProperty('--composer-height', Math.max(0, window.innerHeight - bottom) + 'px');
+          var cards = document.querySelectorAll('.transcript .approval-live');
+          var direction = '';
+          for (var i = 0; i < cards.length; i++) {
+            var box = cards[i].getBoundingClientRect();
+            if (box.bottom > 0 && box.top < bottom) { direction = ''; break; }
+            if (!direction) direction = box.top >= bottom ? 'down' : 'up';
+          }
+          if (direction) document.body.setAttribute('data-approval-offscreen', direction);
+          else document.body.removeAttribute('data-approval-offscreen');
+        }
+        function queue() {
+          if (queued) return;
+          queued = true;
+          window.requestAnimationFrame(check);
+        }
+        window.addEventListener('scroll', queue, { passive: true });
+        window.addEventListener('resize', queue);
+        new MutationObserver(queue).observe(document.body, { childList: true, subtree: true });
+        queue();
+      }());
+    </script>
+    <script>
+      // Header: hide while reading down, reveal on upward scroll.
+      (function () {
+        var header = document.getElementById('app-header');
+        var lastY = window.scrollY;
+        var hidden = false;
+        window.addEventListener('scroll', function () {
+          var y = window.scrollY;
+          if (y === lastY) return;
+          var delta = y - lastY;
+          if (y <= header.offsetHeight) hidden = false;
+          else if (delta > 6) hidden = true;
+          else if (delta < -6) hidden = false;
+          header.classList.toggle('is-hidden', hidden);
+          lastY = y;
+        }, { passive: true });
+      }());
+    </script>
+  </body>
+</html>
