@@ -16,7 +16,7 @@ forget it and close the stream.
 port sessionToken : Maybe String -> Cmd msg
 
 
-{-| Start, cancel, reset, or save a shell-owned file transfer. The token stays
-in the shell and is never part of this payload.
+{-| Start or cancel a preview, reset file state, or request a native download
+ticket. The token stays in the shell and is never part of this payload.
 -}
 port fileRequest : Encode.Value -> Cmd msg

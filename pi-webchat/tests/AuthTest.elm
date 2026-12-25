@@ -131,7 +131,7 @@ appTests =
 
 initial : Maybe String -> App.Model
 initial token =
-    Tuple.first (App.init { sessionId = Nothing, token = token })
+    Tuple.first (App.init { sessionId = Nothing, token = token, pdfViewerEnabled = False })
 
 
 update : App.Msg -> App.Model -> App.Model

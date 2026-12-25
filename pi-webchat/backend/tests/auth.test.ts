@@ -187,6 +187,7 @@ test("every API route and the stream need a live bearer token", async () => {
       ["GET", "/api/stream"],
       ["GET", "/api/snapshot?session=s"],
       ["GET", "/api/file?session=s&id=call-1"],
+      ["POST", "/api/file/ticket"],
       ["POST", "/api/command"],
       ["POST", "/api/approval"],
       ["POST", "/api/logout"],

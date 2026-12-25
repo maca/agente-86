@@ -42,6 +42,7 @@ function errorJson(response: ServerResponse, status: number, message: string): v
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(body),
     "cache-control": "no-store",
+    "referrer-policy": "no-referrer",
   });
   response.end(body);
 }
@@ -224,6 +225,7 @@ export class FileTransfers {
       "x-content-type-options": "nosniff",
       "content-security-policy": "sandbox; default-src 'none'",
       "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
       "x-file-changed": frame.changed ? "true" : "false",
     });
     transfer.response.flushHeaders();

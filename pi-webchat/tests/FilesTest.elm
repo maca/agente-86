@@ -95,15 +95,15 @@ decodingTests =
 policyTests : List Test
 policyTests =
     [ test "allows only owned image Blob types" <| \_ ->
-        [ ( "a.png", "text/html", Files.ImageViewer "image/png" )
-        , ( "a.jpg", "application/octet-stream", Files.ImageViewer "image/jpeg" )
-        , ( "a.jpeg", "application/octet-stream", Files.ImageViewer "image/jpeg" )
-        , ( "a.gif", "application/octet-stream", Files.ImageViewer "image/gif" )
-        , ( "a.webp", "application/octet-stream", Files.ImageViewer "image/webp" )
-        , ( "a.avif", "application/octet-stream", Files.ImageViewer "image/avif" )
-        , ( "a.bmp", "application/octet-stream", Files.ImageViewer "image/bmp" )
+        [ ( "a.png", "text/html" )
+        , ( "a.jpg", "application/octet-stream" )
+        , ( "a.jpeg", "application/octet-stream" )
+        , ( "a.gif", "application/octet-stream" )
+        , ( "a.webp", "application/octet-stream" )
+        , ( "a.avif", "application/octet-stream" )
+        , ( "a.bmp", "application/octet-stream" )
         ]
-            |> List.map (\( name, mimeType, _ ) -> Files.viewerKind (fileNamed name mimeType))
+            |> List.map (\( name, mimeType ) -> Files.viewerKind True (fileNamed name mimeType))
             |> Expect.equal
                 [ Files.ImageViewer "image/png"
                 , Files.ImageViewer "image/jpeg"
@@ -124,7 +124,7 @@ policyTests =
         , ( "attack.svg", "image/png" )
         , ( "attack.xml", "image/png" )
         ]
-            |> List.map (\( name, mimeType ) -> Files.viewerKind (fileNamed name mimeType))
+            |> List.map (\( name, mimeType ) -> Files.viewerKind True (fileNamed name mimeType))
             |> Expect.equal
                 [ Files.TextViewer
                 , Files.TextViewer
@@ -137,29 +137,46 @@ policyTests =
                 , Files.SourceViewer
                 ]
     , test "uses a safe MIME allow-list when the extension is unknown" <| \_ ->
-        [ Files.viewerKind (fileNamed "no-extension" "text/plain")
-        , Files.viewerKind (fileNamed "no-extension" "application/json")
-        , Files.viewerKind (fileNamed "no-extension" "text/html")
-        , Files.viewerKind (fileNamed "movie.mp4" "video/mp4")
-        , Files.viewerKind (fileNamed "archive.zip" "application/zip")
+        [ Files.viewerKind True (fileNamed "no-extension" "text/plain")
+        , Files.viewerKind True (fileNamed "no-extension" "application/json")
+        , Files.viewerKind True (fileNamed "no-extension" "text/html")
+        , Files.viewerKind True (fileNamed "movie.mp4" "video/mp4")
+        , Files.viewerKind True (fileNamed "archive.zip" "application/zip")
+        , Files.viewerKind True (fileNamed "sound.mp3" "audio/mpeg")
         ]
             |> Expect.equal
-                [ Files.TextViewer, Files.TextViewer, Files.SourceViewer, Files.NoViewer, Files.NoViewer ]
+                [ Files.TextViewer, Files.TextViewer, Files.SourceViewer, Files.NoViewer, Files.NoViewer, Files.NoViewer ]
+    , test "offers PDF only when the browser reports inline support" <| \_ ->
+        let
+            byExtension =
+                fileNamed "paper.pdf" "application/octet-stream"
+
+            byMime =
+                fileNamed "document" "application/pdf"
+        in
+        Expect.all
+            [ \_ -> Files.viewerKind True byExtension |> Expect.equal Files.PdfViewer
+            , \_ -> Files.viewerKind True byMime |> Expect.equal Files.PdfViewer
+            , \_ -> Files.viewerKind False byExtension |> Expect.equal Files.NoViewer
+            , \_ -> Files.viewerKind False byMime |> Expect.equal Files.NoViewer
+            , \_ -> Files.typeLabel byExtension |> Expect.equal "PDF document"
+            ]
+            ()
     ]
 
 
 cardTests : List Test
 cardTests =
-    [ test "shows title filename type size and real actions without details expansion" <| \_ ->
-        Files.card "child" False doneState (Just (result False validDetails)) Nothing Files.init
+    [ test "shows metadata and exactly one View action for a viewable file" <| \_ ->
+        Files.card "child" False doneState (Just (result False validDetails)) Nothing (Files.init True)
             |> Query.fromHtml
             |> Expect.all
                 [ Query.has [ Selector.class "file-card", Selector.text "Quarterly report" ]
                 , Query.has [ Selector.class "file-card-name", Selector.text "picture.png" ]
                 , Query.has [ Selector.text "PNG image", Selector.text "1.2 KB" ]
-                , Query.find [ Selector.class "file-view" ] >> Query.has [ Selector.tag "button" ]
-                , Query.find [ Selector.class "file-download" ] >> Query.has [ Selector.tag "button" ]
-                , Query.hasNot [ Selector.tag "details" ]
+                , Query.findAll [ Selector.tag "button" ] >> Query.count (Expect.equal 1)
+                , Query.find [ Selector.class "file-view" ] >> Query.has [ Selector.tag "button", Selector.text "View" ]
+                , Query.hasNot [ Selector.class "file-download", Selector.tag "details" ]
                 ]
     , test "does not offer View for an unknown type" <| \_ ->
         let
@@ -169,16 +186,36 @@ cardTests =
             details =
                 detailsFor binary
         in
-        Files.card "child" False doneState (Just (result False details)) Nothing Files.init
+        Files.card "child" False doneState (Just (result False details)) Nothing (Files.init True)
             |> Query.fromHtml
             |> Expect.all
-                [ Query.has [ Selector.class "file-download" ]
+                [ Query.findAll [ Selector.tag "button" ] >> Query.count (Expect.equal 1)
+                , Query.has [ Selector.class "file-download", Selector.text "Download" ]
                 , Query.hasNot [ Selector.class "file-view" ]
                 ]
+    , test "PDF cards follow browser support and retain one action" <| \_ ->
+        let
+            pdf =
+                detailsFor (fileNamed "paper.pdf" "application/pdf")
+
+            check supported present absent =
+                Files.card "child" False doneState (Just (result False pdf)) Nothing (Files.init supported)
+                    |> Query.fromHtml
+                    |> Expect.all
+                        [ Query.findAll [ Selector.tag "button" ] >> Query.count (Expect.equal 1)
+                        , Query.has [ Selector.class present ]
+                        , Query.hasNot [ Selector.class absent ]
+                        ]
+        in
+        Expect.all
+            [ \_ -> check True "file-view" "file-download"
+            , \_ -> check False "file-download" "file-view"
+            ]
+            ()
     , test "falls back to ordinary cards for running failed and invalid results" <| \_ ->
-        [ Files.card "child" False { doneState | status = Protocol.ToolRunning } (Just (result False validDetails)) Nothing Files.init
-        , Files.card "child" False doneState (Just (result True validDetails)) Nothing Files.init
-        , Files.card "child" False doneState (Just (result False (Encode.object []))) Nothing Files.init
+        [ Files.card "child" False { doneState | status = Protocol.ToolRunning } (Just (result False validDetails)) Nothing (Files.init True)
+        , Files.card "child" False doneState (Just (result True validDetails)) Nothing (Files.init True)
+        , Files.card "child" False doneState (Just (result False (Encode.object []))) Nothing (Files.init True)
         ]
             |> List.map Query.fromHtml
             |> List.map (Query.has [ Selector.class "tool-card" ])
@@ -258,28 +295,30 @@ stateTests =
         in
         Files.card "child" False doneState (Just (result False validDetails)) Nothing failed
             |> Query.fromHtml
-            |> Query.find [ Selector.class "file-error" ]
-            |> Query.has [ Selector.text "deleted", Selector.text "share the current file again" ]
-    , test "download readiness requires a second Save action and saved clears state" <| \_ ->
+            |> Expect.all
+                [ Query.find [ Selector.class "file-error" ]
+                    >> Query.has [ Selector.text "deleted", Selector.text "share the current file again" ]
+                , Query.findAll [ Selector.tag "button" ] >> Query.count (Expect.equal 1)
+                , Query.has [ Selector.class "file-view" ]
+                , Query.hasNot [ Selector.class "file-download" ]
+                ]
+    , test "native download has no byte progress or second action" <| \_ ->
         let
             ( downloading, _ ) =
-                Files.update (Files.Start "child" "call-1" shared Files.Download) Files.init
+                Files.update (Files.Start "child" "call-1" shared Files.Download) (Files.init True)
 
-            ( completed, _ ) =
-                Files.update (Files.TransferReady 1 ready) downloading
-
-            ( saved, _ ) =
-                Files.update (Files.Saved 1) completed
+            ( startedDownload, _ ) =
+                Files.update (Files.DownloadStarted 1) downloading
         in
         Expect.all
             [ \_ ->
-                Files.card "child" False doneState (Just (result False validDetails)) Nothing completed
+                Files.card "child" False doneState (Just (result False validDetails)) Nothing downloading
                     |> Query.fromHtml
                     |> Expect.all
-                        [ Query.has [ Selector.class "file-save", Selector.text "Save" ]
-                        , Query.has [ Selector.text "received and checked" ]
+                        [ Query.has [ Selector.class "file-download-pending", Selector.text "Starting download" ]
+                        , Query.hasNot [ Selector.tag "progress", Selector.class "file-save", Selector.text "Discard" ]
                         ]
-            , \_ -> Files.active saved |> Expect.equal Nothing
+            , \_ -> Files.active startedDownload |> Expect.equal Nothing
             ]
             ()
     , test "closing the viewer clears it and Escape emits CloseViewer" <| \_ ->
@@ -310,13 +349,42 @@ stateTests =
             , \_ -> Tuple.first (Files.update Files.CloseViewer completed) |> Files.active |> Expect.equal Nothing
             ]
             ()
+    , test "viewer Download stays open and can be repeated without Save" <| \_ ->
+        let
+            ( completed, _ ) =
+                Files.update (Files.TransferReady 1 ready) started
+
+            ( downloading, _ ) =
+                Files.update Files.DownloadViewer completed
+
+            ( ignoredCompletion, _ ) =
+                Files.update (Files.DownloadStarted 2) downloading
+        in
+        Expect.all
+            [ \_ ->
+                Files.viewer completed
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.class "file-viewer-download" ]
+                    |> Event.simulate Event.click
+                    |> Event.expect Files.DownloadViewer
+            , \_ -> Files.active downloading |> Expect.equal (Files.active completed)
+            , \_ -> Files.active ignoredCompletion |> Expect.equal (Files.active completed)
+            , \_ ->
+                Files.viewer downloading
+                    |> Query.fromHtml
+                    |> Expect.all
+                        [ Query.has [ Selector.class "file-viewer-download", Selector.class "file-image" ]
+                        , Query.hasNot [ Selector.class "file-save", Selector.text "Discard" ]
+                        ]
+            ]
+            ()
     , test "Markdown has rendered and source controls and text has a cap notice" <| \_ ->
         let
             markdown =
                 fileNamed "hostile.md" "text/markdown"
 
             ( loading, _ ) =
-                Files.update (Files.Start "child" "call-1" markdown Files.View) Files.init
+                Files.update (Files.Start "child" "call-1" markdown Files.View) (Files.init True)
 
             textReady =
                 { ready | preview = Files.TextPreview { content = "# Hello", truncated = True } }
@@ -483,14 +551,14 @@ ready =
 
 started : Files.Model
 started =
-    Tuple.first (Files.update (Files.Start "child" "call-1" shared Files.View) Files.init)
+    Tuple.first (Files.update (Files.Start "child" "call-1" shared Files.View) (Files.init True))
 
 
 loadedApp : App.Model
 loadedApp =
     let
         ( initial, _ ) =
-            App.init { sessionId = Nothing, token = Just "never-render-this-token" }
+            App.init { sessionId = Nothing, token = Just "never-render-this-token", pdfViewerEnabled = True }
 
         ( selecting, _ ) =
             App.update (App.SelectSession "child") initial

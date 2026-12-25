@@ -41,6 +41,7 @@ import { ApprovalError, PassApprovals, promptKey, resolvePassScopes, type Approv
 import { approvalTargets, pidNamespace, type ApprovalTarget, type LinkableSession } from "./approval-links.ts";
 import { LoginLimiter, parsePasswordHash, SessionTable, verifyPassword, type PasswordHash } from "./auth.ts";
 import { FileTransfers } from "./daemon-files.ts";
+import { DownloadTickets, validDownloadId } from "./download-tickets.ts";
 
 export { MAX_FIELD_CHARS, MAX_FRAME_BYTES, MAX_MESSAGES_PER_SESSION };
 export const MAX_QUEUE_ITEMS = 100;
@@ -583,6 +584,9 @@ export interface DaemonOptions {
   fileTimeoutMs?: number;
   fileStallMs?: number;
   maxFileTransfers?: number;
+  downloadTicketTtlMs?: number;
+  maxDownloadTickets?: number;
+  maxDownloadTicketsPerLogin?: number;
 }
 
 export interface Daemon {
@@ -791,6 +795,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
   const pendingHellos = new Map<Socket, PendingHello>();
   const pendingSnapshots = new Map<Socket, PendingSnapshot>();
   const fileTransfers = new FileTransfers({ timeoutMs: options.fileTimeoutMs, stallMs: options.fileStallMs, maxConcurrent: options.maxFileTransfers });
+  const downloadTickets = new DownloadTickets({
+    ttlMs: options.downloadTicketTtlMs,
+    maxTickets: options.maxDownloadTickets,
+    maxTicketsPerLogin: options.maxDownloadTicketsPerLogin,
+  });
   const sseClients = new Map<ServerResponse, { keepalive: ReturnType<typeof setInterval>; token?: string }>();
   const httpSockets = new Set<Socket>();
   let closed = false;
@@ -1126,6 +1135,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
 
   function closeStreams(stale: (token: string) => boolean): void {
     fileTransfers.closeStale(stale);
+    downloadTickets.closeStale(stale);
     let closedAny = false;
     for (const [response, client] of sseClients) {
       if (client.token === undefined || !stale(client.token)) continue;
@@ -1172,6 +1182,46 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     }
   }
 
+  async function handleDownloadTicket(request: IncomingMessage, response: ServerResponse, token: string | undefined): Promise<void> {
+    const headers = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
+    if (!sameOrigin(request) || !/^application\/json\b/i.test(request.headers["content-type"] ?? "")) {
+      json(response, 403, { ok: false, error: "cross-origin or non-JSON download refused" }, headers);
+      return;
+    }
+    let sessionId: unknown;
+    let fileId: unknown;
+    try {
+      const value: unknown = JSON.parse(await body(request));
+      if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error();
+      const input = value as Record<string, unknown>;
+      if (Object.keys(input).length !== 2 || !Object.hasOwn(input, "session") || !Object.hasOwn(input, "id")) throw new Error();
+      sessionId = input.session;
+      fileId = input.id;
+    } catch {
+      json(response, 400, { ok: false, error: "invalid download request" }, headers);
+      return;
+    }
+    if (!validDownloadId(sessionId) || !validDownloadId(fileId)) {
+      json(response, 400, { ok: false, error: "invalid download request" }, headers);
+      return;
+    }
+    if (!hub.sessions.has(sessionId)) {
+      json(response, 404, { ok: false, error: "download is not available" }, headers);
+      return;
+    }
+    const socket = liveOwner(sessionId);
+    if (!socket || !socket.writable) {
+      json(response, 503, { ok: false, error: "session extension is not connected" }, headers);
+      return;
+    }
+    const issued = downloadTickets.issue(password ? token : undefined, sessionId, fileId);
+    if (!issued) {
+      json(response, 429, { ok: false, error: "too many pending downloads" }, { ...headers, "retry-after": "1" });
+      return;
+    }
+    json(response, 200, { ok: true, ...issued }, headers);
+  }
+
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", "http://localhost");
 
@@ -1191,14 +1241,45 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     }
 
     // The stream only checks its session; anything else a browser asks for is use.
+    // A native download cannot send Bearer, so only its single-use ticket authorizes it.
     const token = bearer(request);
-    if (password) {
+    const isNativeDownload = request.method === "GET" && url.pathname === "/api/file/download";
+    if (password && !isNativeDownload) {
       const isStream = request.method === "GET" && url.pathname === "/api/stream";
       const expiresAt = token === undefined ? undefined : isStream ? sessions.check(token) : sessions.touch(token);
       if (expiresAt === undefined) {
         json(response, 401, { ok: false, error: "unauthorized" }, { "www-authenticate": "Bearer" });
         return;
       }
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/file/ticket") {
+      await handleDownloadTicket(request, response, token);
+      return;
+    }
+
+    if (isNativeDownload) {
+      const headers = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
+      const keys = [...url.searchParams.keys()];
+      const binding = keys.length === 3 && ["ticket", "session", "id"].every((key) => url.searchParams.getAll(key).length === 1)
+        ? downloadTickets.consume(
+          url.searchParams.get("ticket"),
+          url.searchParams.get("session"),
+          url.searchParams.get("id"),
+          (loginToken) => !password || (loginToken !== undefined && sessions.check(loginToken) !== undefined),
+        )
+        : undefined;
+      if (!binding) {
+        json(response, 404, { ok: false, error: "download is not available" }, headers);
+        return;
+      }
+      const socket = liveOwner(binding.sessionId);
+      if (!socket || !socket.writable) {
+        json(response, 503, { ok: false, error: "session extension is not connected" }, headers);
+        return;
+      }
+      fileTransfers.start(response, binding.sessionId, binding.fileId, socket, password ? binding.loginToken : undefined);
+      return;
     }
 
     if (request.method === "POST" && url.pathname === "/api/logout") {
@@ -1330,6 +1411,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
   maintenance.unref();
   const sweep = setInterval(() => {
     sessions.prune();
+    downloadTickets.prune();
     closeStreams((token) => sessions.check(token) === undefined);
   }, options.sessionSweepMs ?? 5_000);
   sweep.unref();
@@ -1351,6 +1433,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       unsubscribeApprovals?.();
       approvals?.close();
       fileTransfers.close();
+      downloadTickets.close();
       for (const [response, { keepalive }] of sseClients) {
         clearInterval(keepalive);
         response.end();

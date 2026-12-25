@@ -126,6 +126,127 @@ function fileUrl(f: Fixture, id = "call-1", session = "s"): string {
   return `${f.base}/api/file?session=${encodeURIComponent(session)}&id=${encodeURIComponent(id)}`;
 }
 
+async function signIn(f: Fixture): Promise<string> {
+  const response = await fetch(`${f.base}/api/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ password: PASSWORD }),
+  });
+  assert.equal(response.status, 200);
+  return ((await response.json()) as { token: string }).token;
+}
+
+async function issueTicket(f: Fixture, token: string, session = "s", id = "call-1"): Promise<Response> {
+  return fetch(`${f.base}/api/file/ticket`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ session, id }),
+  });
+}
+
+async function ticketUrl(f: Fixture, token: string, session = "s", id = "call-1"): Promise<string> {
+  const response = await issueTicket(f, token, session, id);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  const body = await response.json() as { ok: boolean; url: string; expiresAt: number };
+  assert.equal(body.ok, true);
+  assert.equal(body.url.includes(token), false);
+  assert.ok(body.expiresAt > Date.now() && body.expiresAt <= Date.now() + 60_000);
+  return body.url;
+}
+
+async function unavailable(response: Response): Promise<void> {
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.deepEqual(await response.json(), { ok: false, error: "download is not available" });
+}
+
+test("native download tickets stream attachments without Bearer and cannot be replayed or rebound", async () => {
+  const f = await fixture({ passwordHash: HASH });
+  let extension: FakeExtension | undefined;
+  try {
+    extension = await fakeExtension(f);
+    serveBuffer(extension, Buffer.from("native bytes"), "report.txt", true);
+    assert.equal((await issueTicket(f, "not-a-login")).status, 401);
+    const token = await signIn(f);
+    const url = await ticketUrl(f, token);
+    const response = await fetch(`${f.base}${url}`, { headers: { cookie: `token=${token}` } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-disposition"), "attachment; filename=\"report.txt\"; filename*=UTF-8''report.txt");
+    assert.equal(response.headers.get("content-security-policy"), "sandbox; default-src 'none'");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(response.headers.get("x-file-changed"), "true");
+    assert.equal(await response.text(), "native bytes");
+    const open = extension.frames.find((frame) => frame.op === "fileOpen");
+    assert.deepEqual(open?.op === "fileOpen" ? { sessionId: open.sessionId, fileId: open.fileId } : undefined, { sessionId: "s", fileId: "call-1" });
+    await unavailable(await fetch(`${f.base}${url}`));
+
+    for (const [key, value] of [["session", "other"], ["id", "other"]]) {
+      const bound = new URL(await ticketUrl(f, token), f.base);
+      bound.searchParams.set(key, value);
+      await unavailable(await fetch(bound));
+      bound.searchParams.set(key, key === "session" ? "s" : "call-1");
+      await unavailable(await fetch(bound));
+    }
+    const malformed = new URL(await ticketUrl(f, token), f.base);
+    malformed.searchParams.set("ticket", "not-a-ticket");
+    await unavailable(await fetch(malformed));
+    malformed.searchParams.append("id", "call-1");
+    await unavailable(await fetch(malformed));
+  } finally {
+    extension?.socket.destroy();
+    await f.cleanup();
+  }
+});
+
+test("expired and logged-out native tickets fail before the extension is asked", async () => {
+  const f = await fixture({ passwordHash: HASH, downloadTicketTtlMs: 30 });
+  let extension: FakeExtension | undefined;
+  try {
+    extension = await fakeExtension(f);
+    serveBuffer(extension, Buffer.from("private"));
+    const token = await signIn(f);
+    const expired = await ticketUrl(f, token);
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    await unavailable(await fetch(`${f.base}${expired}`));
+    assert.equal(extension.frames.filter((frame) => frame.op === "fileOpen").length, 0);
+
+    const loggedOut = await ticketUrl(f, token);
+    const other = await signIn(f);
+    const stillLive = await ticketUrl(f, other);
+    const logout = await fetch(`${f.base}/api/logout`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    assert.equal(logout.status, 200);
+    await unavailable(await fetch(`${f.base}${loggedOut}`));
+    assert.equal((await fetch(`${f.base}${stillLive}`)).status, 200);
+    assert.equal(extension.frames.filter((frame) => frame.op === "fileOpen").length, 1);
+  } finally {
+    extension?.socket.destroy();
+    await f.cleanup();
+  }
+});
+
+test("ticket issuance bounds JSON and rejects unknown sessions without details", async () => {
+  const f = await fixture({ passwordHash: HASH });
+  try {
+    const token = await signIn(f);
+    const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+    for (const input of [{}, { session: "s" }, { session: "s", id: "call-1", path: "/etc/passwd" }, { session: "x".repeat(1025), id: "call-1" }]) {
+      const response = await fetch(`${f.base}/api/file/ticket`, { method: "POST", headers, body: JSON.stringify(input) });
+      assert.equal(response.status, 400);
+    }
+    await unavailable(await issueTicket(f, token, "unknown"));
+    const crossOrigin = await fetch(`${f.base}/api/file/ticket`, {
+      method: "POST", headers: { ...headers, origin: "https://evil.example" }, body: JSON.stringify({ session: "s", id: "call-1" }),
+    });
+    assert.equal(crossOrigin.status, 403);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("daemon round-trips a multi-chunk binary file byte for byte", async () => {
   const f = await fixture();
   let extension: FakeExtension | undefined;

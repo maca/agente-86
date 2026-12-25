@@ -21,7 +21,7 @@ import Char
 import Html exposing (Html, button, div, h2, h3, img, node, p, progress, section, span, text)
 import Html.Attributes as Attr exposing (alt, attribute, class, classList, id, src, type_)
 import Html.Events exposing (on, onClick)
-import Html.Lazy exposing (lazy4)
+import Html.Lazy exposing (lazy5)
 import Json.Decode as Decode
 import Json.Encode as Encode
 import PiWebchat.Highlight as Highlight
@@ -36,6 +36,7 @@ import PiWebchat.Tool as Tool
 type alias Model =
     { nextRequest : Int
     , current : Maybe Active
+    , pdfViewerEnabled : Bool
     }
 
 
@@ -131,21 +132,21 @@ type Msg
     = Start String String SharedFile Purpose
     | Cancel
     | CloseViewer
-    | Save
+    | DownloadViewer
     | ToggleMarkdown
     | ToggleImageSize
     | TransferProgress Int Int Int
     | TransferReady Int ReadyData
     | TransferFailed Int Error
-    | Saved Int
+    | DownloadStarted Int
     | PortEvent Decode.Value
 
 
 {-| No request or retained file metadata.
 -}
-init : Model
-init =
-    { nextRequest = 1, current = Nothing }
+init : Bool -> Model
+init pdfViewerEnabled =
+    { nextRequest = 1, current = Nothing, pdfViewerEnabled = pdfViewerEnabled }
 
 
 {-| The one active transfer, if any.
@@ -162,7 +163,7 @@ clear model =
     { model | current = Nothing }
 
 
-{-| Ask the shell to abort every fetch and release every retained byte and URL.
+{-| Abort previews and ticket requests, releasing retained bytes and URLs.
 -}
 cancelAll : Cmd Msg
 cancelAll =
@@ -189,19 +190,24 @@ update msg model =
                     }
 
                 command =
-                    Encode.object
-                        [ ( "action", Encode.string "start" )
-                        , ( "requestId", Encode.int requestId )
-                        , ( "sessionId", Encode.string sessionId )
-                        , ( "fileId", Encode.string fileId )
-                        , ( "name", Encode.string (sanitizeName file.name) )
-                        , ( "purpose", Encode.string (purposeName purpose) )
-                        , ( "viewer", Encode.string (viewerName (viewerKind file)) )
-                        , ( "blobType", Encode.string (viewerBlobType (viewerKind file)) )
-                        ]
+                    case purpose of
+                        View ->
+                            Ports.fileRequest
+                                (Encode.object
+                                    [ ( "action", Encode.string "start" )
+                                    , ( "requestId", Encode.int requestId )
+                                    , ( "sessionId", Encode.string sessionId )
+                                    , ( "fileId", Encode.string fileId )
+                                    , ( "viewer", Encode.string (viewerName (viewerKind model.pdfViewerEnabled file)) )
+                                    , ( "blobType", Encode.string (viewerBlobType (viewerKind model.pdfViewerEnabled file)) )
+                                    ]
+                                )
+
+                        Download ->
+                            nativeDownloadCommand requestId sessionId fileId
             in
-            ( { nextRequest = requestId + 1, current = Just current }
-            , Ports.fileRequest command
+            ( { model | nextRequest = requestId + 1, current = Just current }
+            , command
             )
 
         Cancel ->
@@ -210,19 +216,13 @@ update msg model =
         CloseViewer ->
             ( clear model, cancelCurrent model )
 
-        Save ->
+        DownloadViewer ->
             case model.current of
                 Just current ->
-                    case current.status of
-                        Ready _ ->
-                            ( model
-                            , Ports.fileRequest
-                                (Encode.object
-                                    [ ( "action", Encode.string "save" )
-                                    , ( "requestId", Encode.int current.requestId )
-                                    , ( "name", Encode.string (sanitizeName current.file.name) )
-                                    ]
-                                )
+                    case ( current.purpose, current.status ) of
+                        ( View, Ready _ ) ->
+                            ( { model | nextRequest = model.nextRequest + 1 }
+                            , nativeDownloadCommand model.nextRequest current.sessionId current.fileId
                             )
 
                         _ ->
@@ -266,10 +266,14 @@ update msg model =
                 Nothing ->
                     ( model, Cmd.none )
 
-        Saved requestId ->
+        DownloadStarted requestId ->
             case currentFor requestId model of
-                Just _ ->
-                    ( clear model, Cmd.none )
+                Just current ->
+                    if current.purpose == Download then
+                        ( clear model, Cmd.none )
+
+                    else
+                        ( model, Cmd.none )
 
                 Nothing ->
                     ( model, Cmd.none )
@@ -327,14 +331,16 @@ cancelCurrent model =
             Cmd.none
 
 
-purposeName : Purpose -> String
-purposeName purpose =
-    case purpose of
-        View ->
-            "view"
-
-        Download ->
-            "download"
+nativeDownloadCommand : Int -> String -> String -> Cmd Msg
+nativeDownloadCommand requestId sessionId fileId =
+    Ports.fileRequest
+        (Encode.object
+            [ ( "action", Encode.string "download" )
+            , ( "requestId", Encode.int requestId )
+            , ( "sessionId", Encode.string sessionId )
+            , ( "fileId", Encode.string fileId )
+            ]
+        )
 
 
 viewerName : Viewer -> String
@@ -394,8 +400,8 @@ eventDecoder =
                             (Decode.field "requestId" Decode.int)
                             (Decode.field "error" (Decode.string |> Decode.map errorFromCode))
 
-                    "saved" ->
-                        Decode.map Saved (Decode.field "requestId" Decode.int)
+                    "downloaded" ->
+                        Decode.map DownloadStarted (Decode.field "requestId" Decode.int)
 
                     _ ->
                         Decode.fail "unknown file event"
@@ -592,9 +598,10 @@ sanitizeName name =
 
 
 {-| The fixed viewer allow-list. A known extension wins over a hostile MIME.
+PDF is offered only when the browser reports an inline viewer at startup.
 -}
-viewerKind : SharedFile -> Viewer
-viewerKind file =
+viewerKind : Bool -> SharedFile -> Viewer
+viewerKind pdfViewerEnabled file =
     case extension file.name of
         "png" ->
             ImageViewer "image/png"
@@ -624,7 +631,11 @@ viewerKind file =
             MarkdownViewer
 
         "pdf" ->
-            PdfViewer
+            if pdfViewerEnabled then
+                PdfViewer
+
+            else
+                NoViewer
 
         "html" ->
             SourceViewer
@@ -643,11 +654,11 @@ viewerKind file =
                 TextViewer
 
             else
-                viewerFromMime (String.toLower file.mimeType)
+                viewerFromMime pdfViewerEnabled (String.toLower file.mimeType)
 
 
-viewerFromMime : String -> Viewer
-viewerFromMime mimeType =
+viewerFromMime : Bool -> String -> Viewer
+viewerFromMime pdfViewerEnabled mimeType =
     case mimeType of
         "image/png" ->
             ImageViewer "image/png"
@@ -671,7 +682,11 @@ viewerFromMime mimeType =
             MarkdownViewer
 
         "application/pdf" ->
-            PdfViewer
+            if pdfViewerEnabled then
+                PdfViewer
+
+            else
+                NoViewer
 
         "text/html" ->
             SourceViewer
@@ -721,7 +736,7 @@ extension name =
 -}
 typeLabel : SharedFile -> String
 typeLabel file =
-    case viewerKind file of
+    case viewerKind True file of
         ImageViewer "image/png" ->
             "PNG image"
 
@@ -849,7 +864,7 @@ card sessionId toolsExpanded state resultMessage arguments model =
             Tool.cardWithArgs toolsExpanded state resultMessage arguments
 
         Just _ ->
-            lazy4 decodedCard sessionId state.toolCallId resultMessage (activeFor sessionId state.toolCallId model)
+            lazy5 decodedCard sessionId state.toolCallId resultMessage (activeFor sessionId state.toolCallId model) model.pdfViewerEnabled
 
 
 activeFor : String -> String -> Model -> Maybe Active
@@ -865,13 +880,13 @@ activeFor sessionId fileId model =
             )
 
 
-decodedCard : String -> String -> Maybe Message -> Maybe Active -> Html Msg
-decodedCard sessionId fileId resultMessage current =
+decodedCard : String -> String -> Maybe Message -> Maybe Active -> Bool -> Html Msg
+decodedCard sessionId fileId resultMessage current pdfViewerEnabled =
     case resultMessage of
         Just (ToolResultMessage result) ->
             case decodeDetails result.details of
                 Just file ->
-                    fileCard sessionId fileId file current
+                    fileCard pdfViewerEnabled sessionId fileId file current
 
                 Nothing ->
                     text ""
@@ -880,8 +895,8 @@ decodedCard sessionId fileId resultMessage current =
             text ""
 
 
-fileCard : String -> String -> SharedFile -> Maybe Active -> Html Msg
-fileCard sessionId fileId file current =
+fileCard : Bool -> String -> String -> SharedFile -> Maybe Active -> Html Msg
+fileCard pdfViewerEnabled sessionId fileId file current =
     div [ class "file-card", attribute "data-file-id" fileId ]
         [ div [ class "file-card-heading" ]
             [ h3 [ class "file-card-title" ] [ text (displayTitle file) ]
@@ -897,7 +912,7 @@ fileCard sessionId fileId file current =
             ]
         , case current of
             Nothing ->
-                initialActions sessionId fileId file
+                initialActions pdfViewerEnabled sessionId fileId file
 
             Just currentActive ->
                 activeCard currentActive
@@ -924,77 +939,78 @@ hasDistinctTitle file =
         |> Maybe.withDefault False
 
 
-initialActions : String -> String -> SharedFile -> Html Msg
-initialActions sessionId fileId file =
+initialActions : Bool -> String -> String -> SharedFile -> Html Msg
+initialActions pdfViewerEnabled sessionId fileId file =
     div [ class "file-card-actions" ]
-        [ if viewerKind file /= NoViewer then
+        [ actionButton
+            sessionId
+            fileId
+            file
+            (if viewerKind pdfViewerEnabled file /= NoViewer then
+                View
+
+             else
+                Download
+            )
+        ]
+
+
+actionButton : String -> String -> SharedFile -> Purpose -> Html Msg
+actionButton sessionId fileId file purpose =
+    case purpose of
+        View ->
             button
                 [ class "button file-view", type_ "button", onClick (Start sessionId fileId file View) ]
                 [ text "View" ]
 
-          else
-            text ""
-        , button
-            [ class "button primary file-download", type_ "button", onClick (Start sessionId fileId file Download) ]
-            [ text "Download" ]
-        ]
+        Download ->
+            button
+                [ class "button primary file-download", type_ "button", onClick (Start sessionId fileId file Download) ]
+                [ text "Download" ]
 
 
 activeCard : Active -> Html Msg
 activeCard current =
     case current.status of
         Loading progressData ->
-            div [ class "file-transfer" ]
-                [ div [ class "file-progress-label" ]
-                    [ text
-                        ("Receiving "
-                            ++ current.file.name
-                            ++ ": "
-                            ++ formatSize progressData.received
-                            ++ " of "
-                            ++ formatSize progressData.total
-                        )
-                    ]
-                , progress
-                    [ Attr.max (String.fromInt (max 1 progressData.total))
-                    , Attr.value (String.fromInt progressData.received)
-                    , attribute "aria-label" ("Received " ++ String.fromInt progressData.received ++ " of " ++ String.fromInt progressData.total ++ " bytes")
-                    ]
-                    []
-                , button [ class "button file-cancel", type_ "button", onClick Cancel ] [ text "Cancel" ]
-                ]
+            case current.purpose of
+                View ->
+                    div [ class "file-transfer" ]
+                        [ div [ class "file-progress-label" ]
+                            [ text
+                                ("Receiving "
+                                    ++ current.file.name
+                                    ++ ": "
+                                    ++ formatSize progressData.received
+                                    ++ " of "
+                                    ++ formatSize progressData.total
+                                )
+                            ]
+                        , progress
+                            [ Attr.max (String.fromInt (max 1 progressData.total))
+                            , Attr.value (String.fromInt progressData.received)
+                            , attribute "aria-label" ("Received " ++ String.fromInt progressData.received ++ " of " ++ String.fromInt progressData.total ++ " bytes")
+                            ]
+                            []
+                        , button [ class "button file-cancel", type_ "button", onClick Cancel ] [ text "Cancel" ]
+                        ]
+
+                Download ->
+                    div [ class "file-transfer" ]
+                        [ p [ class "file-download-pending", attribute "role" "status" ] [ text "Starting download…" ] ]
 
         Failed error ->
             div [ class "file-transfer" ]
                 [ p [ class "file-error", attribute "role" "alert" ] [ text ("Error: " ++ errorText error) ]
-                , div [ class "file-card-actions" ]
-                    [ if viewerKind current.file /= NoViewer then
-                        button [ class "button file-view", type_ "button", onClick (Start current.sessionId current.fileId current.file View) ] [ text "View" ]
-
-                      else
-                        text ""
-                    , button [ class "button primary file-download", type_ "button", onClick (Start current.sessionId current.fileId current.file Download) ] [ text "Download" ]
-                    ]
+                , div [ class "file-card-actions" ] [ actionButton current.sessionId current.fileId current.file current.purpose ]
                 ]
 
         Ready ready ->
             div [ class "file-transfer" ]
-                ([ changedNotice ready.changed ]
-                    ++ (case current.purpose of
-                            Download ->
-                                [ p [ class "file-ready" ] [ text ("Ready: " ++ formatSize ready.size ++ " received and checked. Tap Save to keep the file.") ]
-                                , div [ class "file-card-actions" ]
-                                    [ button [ class "button primary file-save", type_ "button", onClick Save ] [ text "Save" ]
-                                    , button [ class "button file-cancel", type_ "button", onClick Cancel ] [ text "Discard" ]
-                                    ]
-                                ]
-
-                            View ->
-                                [ p [ class "file-ready" ] [ text "Viewer open. Closing it releases the file from this page." ]
-                                , button [ class "button file-close", type_ "button", onClick CloseViewer ] [ text "Close viewer" ]
-                                ]
-                       )
-                )
+                [ changedNotice ready.changed
+                , p [ class "file-ready" ] [ text "Viewer open. Closing it releases the file from this page." ]
+                , button [ class "button file-close", type_ "button", onClick CloseViewer ] [ text "Close viewer" ]
+                ]
 
 
 changedNotice : Bool -> Html Msg
@@ -1014,7 +1030,7 @@ viewer model =
         Just current ->
             case ( current.purpose, current.status ) of
                 ( View, Ready ready ) ->
-                    viewerDialog current ready
+                    viewerDialog model.pdfViewerEnabled current ready
 
                 _ ->
                     text ""
@@ -1023,8 +1039,8 @@ viewer model =
             text ""
 
 
-viewerDialog : Active -> ReadyData -> Html Msg
-viewerDialog current ready =
+viewerDialog : Bool -> Active -> ReadyData -> Html Msg
+viewerDialog pdfViewerEnabled current ready =
     div [ class "file-viewer-overlay" ]
         [ section
             [ class "file-viewer-dialog"
@@ -1045,12 +1061,12 @@ viewerDialog current ready =
                         text ""
                     ]
                 , div [ class "file-viewer-actions" ]
-                    [ button [ class "button primary file-viewer-download", type_ "button", onClick Save ] [ text "Download" ]
+                    [ button [ class "button primary file-viewer-download", type_ "button", onClick DownloadViewer ] [ text "Download" ]
                     , button [ class "button file-viewer-close", id "file-viewer-close", type_ "button", onClick CloseViewer ] [ text "Close" ]
                     ]
                 ]
             , changedNotice ready.changed
-            , div [ class "file-viewer-content" ] [ previewContent current ready ]
+            , div [ class "file-viewer-content" ] [ previewContent pdfViewerEnabled current ready ]
             ]
         ]
 
@@ -1068,9 +1084,9 @@ escapeDecoder =
             )
 
 
-previewContent : Active -> ReadyData -> Html Msg
-previewContent current ready =
-    case ( viewerKind current.file, ready.preview ) of
+previewContent : Bool -> Active -> ReadyData -> Html Msg
+previewContent pdfViewerEnabled current ready =
+    case ( viewerKind pdfViewerEnabled current.file, ready.preview ) of
         ( ImageViewer _, ObjectUrl url ) ->
             div [ class "file-image-viewer" ]
                 [ button [ class "button file-image-size", type_ "button", onClick ToggleImageSize ]

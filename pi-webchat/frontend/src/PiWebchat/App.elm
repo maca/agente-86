@@ -74,6 +74,7 @@ type alias Model =
 type alias Flags =
     { sessionId : Maybe String
     , token : Maybe String
+    , pdfViewerEnabled : Bool
     }
 
 
@@ -125,7 +126,7 @@ init flags =
             , drawerOpen = False
             , taskDrawer = Tasks.init
             , approvals = Approvals.init
-            , files = Files.init
+            , files = Files.init flags.pdfViewerEnabled
             , notice = Nothing
             , preferredSession = flags.sessionId
             , loadingSession = Nothing

@@ -22,7 +22,11 @@
         var token = sessionStorage.getItem(TOKEN_KEY);
         var app = Elm.Main.init({
           node: document.getElementById('main'),
-          flags: { sessionId: params.get('session'), token: token }
+          flags: {
+            sessionId: params.get('session'),
+            token: token,
+            pdfViewerEnabled: navigator.pdfViewerEnabled === true
+          }
         });
         window.addEventListener('pi-webchat:overlay-back', function (event) {
           app.ports.overlayBack.send(event.detail);
@@ -167,12 +171,8 @@
         });
 
         var fileTransfers = new Map();
+        var nativeDownloads = new Map();
         var textPreviewLimit = 1048576;
-
-        function safeFileName(name) {
-          var cleaned = String(name || '').replace(/[\u0000-\u001f\u007f-\u009f/\\]/g, '');
-          return !cleaned.trim() || cleaned === '.' || cleaned === '..' ? 'download' : cleaned;
-        }
 
         function currentFile(file) {
           return fileTransfers.get(file.id) === file;
@@ -193,6 +193,19 @@
 
         function cancelFiles() {
           Array.from(fileTransfers.values()).forEach(cancelFile);
+          Array.from(nativeDownloads.values()).forEach(cancelNativeDownload);
+        }
+
+        function cancelNativeDownload(download) {
+          if (!download) return;
+          nativeDownloads.delete(download.id);
+          download.controller.abort();
+        }
+
+        function nativeEvent(download, event) {
+          if (nativeDownloads.get(download.id) !== download) return;
+          event.requestId = download.id;
+          app.ports.fileEvent.send(event);
         }
 
         function fileEvent(file, event) {
@@ -266,10 +279,6 @@
               readyFile(file, { preview: 'unavailable', note: 'The bytes do not start with a PDF signature. Use Download to save the file.' });
               return;
             }
-            if (!navigator.pdfViewerEnabled) {
-              readyFile(file, { preview: 'unavailable', note: 'This browser has no inline PDF viewer. Use Download to open the PDF in another app.' });
-              return;
-            }
             file.url = URL.createObjectURL(new Blob(file.chunks, { type: 'application/pdf' }));
             readyFile(file, { preview: 'object', url: file.url });
           });
@@ -277,10 +286,6 @@
 
         function completeFile(file) {
           if (file.received !== file.total) throw { fileCode: 'interrupted' };
-          if (file.purpose === 'download') {
-            readyFile(file, { preview: 'none' });
-            return;
-          }
           if (file.viewer === 'text' || file.viewer === 'markdown' || file.viewer === 'source') {
             return previewText(file);
           }
@@ -301,10 +306,8 @@
             id: command.requestId,
             sessionId: command.sessionId,
             fileId: command.fileId,
-            purpose: command.purpose,
             viewer: command.viewer,
             blobType: command.blobType,
-            name: safeFileName(command.name),
             controller: new AbortController(),
             chunks: [],
             received: 0,
@@ -365,29 +368,60 @@
             });
         }
 
-        function saveFile(command) {
-          var file = fileTransfers.get(command.requestId);
-          if (!file || !file.ready || file.received !== file.total) return;
-          var blob = new Blob(file.chunks, { type: 'application/octet-stream' });
-          var url = URL.createObjectURL(blob);
-          var anchor = document.createElement('a');
-          anchor.href = url;
-          anchor.download = safeFileName(command.name);
-          anchor.hidden = true;
-          document.body.appendChild(anchor);
-          anchor.click();
-          anchor.remove();
-          setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-          if (file.purpose === 'view') return;
-          cancelFile(file);
-          app.ports.fileEvent.send({ requestId: file.id, status: 'saved' });
+        function downloadFile(command) {
+          var download = { id: command.requestId, controller: new AbortController() };
+          nativeDownloads.set(download.id, download);
+          fetch('/api/file/ticket', {
+            method: 'POST',
+            headers: Object.assign(bearer(), { 'content-type': 'application/json' }),
+            body: JSON.stringify({ session: command.sessionId, id: command.fileId }),
+            cache: 'no-store',
+            referrerPolicy: 'no-referrer',
+            signal: download.controller.signal
+          }).then(function (response) {
+            if (nativeDownloads.get(download.id) !== download) return;
+            if (response.status === 401) {
+              cancelNativeDownload(download);
+              signedOut();
+              return;
+            }
+            if (!response.ok) {
+              return response.arrayBuffer().then(function () {
+                throw { fileCode: httpFileError(response.status) };
+              });
+            }
+            return response.json().then(function (body) {
+              if (!body || body.ok !== true || typeof body.url !== 'string') throw { fileCode: 'failed' };
+              var url = new URL(body.url, window.location.href);
+              if (url.origin !== window.location.origin || url.pathname !== '/api/file/download') {
+                throw { fileCode: 'failed' };
+              }
+              var anchor = document.createElement('a');
+              anchor.href = url.href;
+              anchor.rel = 'noopener noreferrer';
+              anchor.referrerPolicy = 'no-referrer';
+              anchor.hidden = true;
+              document.body.appendChild(anchor);
+              anchor.click();
+              anchor.remove();
+              nativeEvent(download, { status: 'downloaded' });
+              nativeDownloads.delete(download.id);
+            });
+          }).catch(function (error) {
+            if (nativeDownloads.get(download.id) !== download) return;
+            var code = error && error.fileCode ? error.fileCode : 'interrupted';
+            nativeDownloads.delete(download.id);
+            app.ports.fileEvent.send({ requestId: download.id, status: 'error', error: code });
+          });
         }
 
         app.ports.fileRequest.subscribe(function (command) {
           if (command.action === 'start') startFile(command);
-          else if (command.action === 'save') saveFile(command);
-          else if (command.action === 'cancel') cancelFile(fileTransfers.get(command.requestId));
-          else if (command.action === 'reset') cancelFiles();
+          else if (command.action === 'download') downloadFile(command);
+          else if (command.action === 'cancel') {
+            cancelFile(fileTransfers.get(command.requestId));
+            cancelNativeDownload(nativeDownloads.get(command.requestId));
+          } else if (command.action === 'reset') cancelFiles();
         });
         window.addEventListener('beforeunload', cancelFiles);
 
