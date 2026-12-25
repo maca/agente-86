@@ -1,5 +1,6 @@
 module PiWebchat.Transcript exposing
     ( Approvals
+    , Msg(..)
     , view
     )
 
@@ -7,7 +8,7 @@ module PiWebchat.Transcript exposing
 
 # View
 
-@docs Approvals, view
+@docs Approvals, Msg, view
 
 -}
 
@@ -16,6 +17,8 @@ import Html.Attributes exposing (alt, class, property, src)
 import Html.Lazy exposing (lazy)
 import Json.Decode as Decode
 import Json.Encode as Encode
+import PiWebchat.Approvals as Approvals
+import PiWebchat.Files as Files
 import PiWebchat.Markdown as Markdown
 import PiWebchat.Protocol exposing
     ( ApprovalRecord
@@ -28,22 +31,28 @@ import PiWebchat.Protocol exposing
     , ToolStatus(..)
     )
 import PiWebchat.Session as Session
-import PiWebchat.Tool as Tool
+
+
+{-| Transcript actions stay separate until the application maps them.
+-}
+type Msg
+    = ApprovalMsg Approvals.Msg
+    | FileMsg Files.Msg
 
 
 {-| Where pass-sandbox prompts go: each history record at its place in the
 transcript, and live prompts that have no record here by the time they appeared.
 -}
-type alias Approvals msg =
-    { record : ApprovalRecord -> Html msg
-    , unrecorded : List ( Int, Html msg )
+type alias Approvals =
+    { record : ApprovalRecord -> Html Approvals.Msg
+    , unrecorded : List ( Int, Html Approvals.Msg )
     }
 
 
 {-| Render committed messages, the streaming partial, and tools not already in the transcript.
 -}
-view : Bool -> Bool -> Approvals msg -> Session.Session -> Html msg
-view thinkingExpanded toolsExpanded approvals session =
+view : Bool -> Bool -> Approvals -> Files.Model -> Session.Session -> Html Msg
+view thinkingExpanded toolsExpanded approvals files session =
     let
         messages =
             Session.messages session
@@ -67,18 +76,23 @@ view thinkingExpanded toolsExpanded approvals session =
                 |> List.filter (\tool -> not (List.member tool.toolCallId represented))
                 |> List.map
                     (\tool ->
-                        Tool.cardWithArgs toolsExpanded tool
+                        Files.card (Session.id session) toolsExpanded tool
                             (findToolResult tool.toolCallId contextMessages)
                             (findArguments tool.toolCallId contextMessages)
+                            files
+                            |> Html.map FileMsg
                     )
     in
     div [ class "transcript" ]
         [ div [ class "messages" ]
-            (interleave (List.sortBy Tuple.first approvals.unrecorded)
+            (interleave
+                (List.sortBy Tuple.first approvals.unrecorded
+                    |> List.map (Tuple.mapSecond (Html.map ApprovalMsg))
+                )
                 (List.indexedMap
                     (\index message ->
                         ( messageTimestamp message
-                        , messageView approvals.record thinkingExpanded toolsExpanded False session contextMessages index message
+                        , messageView approvals.record thinkingExpanded toolsExpanded False files session contextMessages index message
                         )
                     )
                     messages
@@ -88,7 +102,7 @@ view thinkingExpanded toolsExpanded approvals session =
             Just message ->
                 div [ class "partial-message" ]
                     [ div [ class "partial-label" ] [ text "Streaming" ]
-                    , messageView approvals.record thinkingExpanded toolsExpanded True session contextMessages
+                    , messageView approvals.record thinkingExpanded toolsExpanded True files session contextMessages
                         (List.length messages)
                         message
                     ]
@@ -242,8 +256,8 @@ queueStatusClass status =
             "failed"
 
 
-messageView : (ApprovalRecord -> Html msg) -> Bool -> Bool -> Bool -> Session.Session -> List Message -> Int -> Message -> Html msg
-messageView approvalRecord thinkingExpanded toolsExpanded isPartial session contextMessages index message =
+messageView : (ApprovalRecord -> Html Approvals.Msg) -> Bool -> Bool -> Bool -> Files.Model -> Session.Session -> List Message -> Int -> Message -> Html Msg
+messageView approvalRecord thinkingExpanded toolsExpanded isPartial files session contextMessages index message =
     case message of
         UserMessage user ->
             div [ class "message user-message" ]
@@ -255,7 +269,7 @@ messageView approvalRecord thinkingExpanded toolsExpanded isPartial session cont
             div [ class "message assistant-message" ]
                 ([ div [ class "message-label" ] [ text "Assistant" ] ]
                     ++ List.map
-                        (assistantBlock thinkingExpanded toolsExpanded isPartial session contextMessages)
+                        (assistantBlock thinkingExpanded toolsExpanded isPartial files session contextMessages)
                         assistant.content
                     ++ assistantError assistant.errorMessage
                 )
@@ -276,8 +290,10 @@ messageView approvalRecord thinkingExpanded toolsExpanded isPartial session cont
                     state =
                         stateForCall result.toolCallId result.toolName fallbackStatus session
                 in
-                Tool.cardWithArgs toolsExpanded state (Just message)
+                Files.card (Session.id session) toolsExpanded state (Just message)
                     (findArguments result.toolCallId contextMessages)
+                    files
+                    |> Html.map FileMsg
 
         BashExecutionMessage bash ->
             let
@@ -290,14 +306,15 @@ messageView approvalRecord thinkingExpanded toolsExpanded isPartial session cont
                     , durationMs = Nothing
                     }
             in
-            Tool.cardWithArgs toolsExpanded state (Just message) Nothing
+            Files.card (Session.id session) toolsExpanded state (Just message) Nothing files
+                |> Html.map FileMsg
 
         CustomMessage custom ->
             if custom.display then
                 div [ class "message custom-message" ]
                     ([ div [ class "message-label" ] [ text custom.customType ] ]
                         ++ List.map
-                            (assistantBlock thinkingExpanded toolsExpanded False session contextMessages)
+                            (assistantBlock thinkingExpanded toolsExpanded False files session contextMessages)
                             custom.content
                     )
 
@@ -323,7 +340,7 @@ messageView approvalRecord thinkingExpanded toolsExpanded isPartial session cont
                 ]
 
         ApprovalRecordMessage record ->
-            approvalRecord record
+            Html.map ApprovalMsg (approvalRecord record)
 
         OtherMessage other ->
             div [ class "message other-message" ]
@@ -332,8 +349,8 @@ messageView approvalRecord thinkingExpanded toolsExpanded isPartial session cont
                 ]
 
 
-assistantBlock : Bool -> Bool -> Bool -> Session.Session -> List Message -> Block -> Html msg
-assistantBlock thinkingExpanded toolsExpanded isPartial session contextMessages block =
+assistantBlock : Bool -> Bool -> Bool -> Files.Model -> Session.Session -> List Message -> Block -> Html Msg
+assistantBlock thinkingExpanded toolsExpanded isPartial files session contextMessages block =
     case block of
         Text content ->
             div [ class "assistant-text" ] [ lazy Markdown.toHtml content ]
@@ -368,7 +385,8 @@ assistantBlock thinkingExpanded toolsExpanded isPartial session contextMessages 
                 state =
                     stateForCall call.id call.name fallbackStatus session
             in
-            Tool.cardWithArgs toolsExpanded state result (Just call.arguments)
+            Files.card (Session.id session) toolsExpanded state result (Just call.arguments) files
+                |> Html.map FileMsg
 
         Image image ->
             imageView image

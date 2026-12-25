@@ -20,12 +20,15 @@ import Browser.Dom
 import Html exposing (Html, aside, button, div, h2, header, li, main_, nav, span, text, ul)
 import Html.Attributes exposing (attribute, class, classList, disabled, id, style, title)
 import Html.Events exposing (onClick)
-import Html.Lazy exposing (lazy4)
+import Html.Lazy exposing (lazy, lazy5)
 import Http
 import Json.Decode as Decode
 import Url
 import PiWebchat.Approvals as Approvals
+import PiWebchat.Auth as Auth
 import PiWebchat.Composer as Composer
+import PiWebchat.Files as Files
+import PiWebchat.Ports as Ports
 import PiWebchat.Protocol as Protocol exposing (SessionMeta, SessionStatus(..))
 import PiWebchat.Session as Session
 import PiWebchat.Tasks as Tasks
@@ -46,7 +49,8 @@ type alias BufferedEvent =
 {-| The selected session and application chrome state.
 -}
 type alias Model =
-    { current : Maybe Session.Session
+    { auth : Auth.Auth
+    , current : Maybe Session.Session
     , sessions : List SessionMeta
     , composer : Composer.Model
     , thinkingExpanded : Bool
@@ -54,6 +58,7 @@ type alias Model =
     , drawerOpen : Bool
     , taskDrawer : Tasks.Model
     , approvals : Approvals.Model
+    , files : Files.Model
     , notice : Maybe Notice
     , preferredSession : Maybe String
     , loadingSession : Maybe String
@@ -67,7 +72,9 @@ type alias Model =
 {-| Flags supplied by the HTML shell.
 -}
 type alias Flags =
-    { sessionId : Maybe String }
+    { sessionId : Maybe String
+    , token : Maybe String
+    }
 
 
 type alias Notice =
@@ -88,6 +95,7 @@ type Msg
     | ToggleTools
     | TasksMsg Tasks.Msg
     | ApprovalsMsg Approvals.Msg
+    | FilesMsg Files.Msg
     | JumpTo String
     | NoOp
     | DismissNotice
@@ -96,6 +104,10 @@ type Msg
     | SnapshotFailed String String
     | CommandSent
     | CommandFailed String
+    | AuthMsg Auth.Msg
+    | AuthRequired
+    | SessionExpired
+    | SignOut
 
 
 {-| Start with no selection and optionally request the URL session. -}
@@ -103,7 +115,8 @@ init : Flags -> ( Model, Cmd Msg )
 init flags =
     let
         model =
-            { current = Nothing
+            { auth = Auth.init flags.token
+            , current = Nothing
             , sessions = []
             , composer = Composer.init
             , thinkingExpanded = False
@@ -111,6 +124,7 @@ init flags =
             , drawerOpen = False
             , taskDrawer = Tasks.init
             , approvals = Approvals.init
+            , files = Files.init
             , notice = Nothing
             , preferredSession = flags.sessionId
             , loadingSession = Nothing
@@ -146,9 +160,16 @@ update msg model =
         ApprovalsMsg approvalsMsg ->
             let
                 ( approvals, cmd ) =
-                    Approvals.update approvalsMsg model.approvals
+                    Approvals.update (Auth.headers model.auth) approvalsMsg model.approvals
             in
             ( { model | approvals = approvals }, Cmd.map ApprovalsMsg cmd )
+
+        FilesMsg filesMsg ->
+            let
+                ( files, cmd ) =
+                    Files.update filesMsg model.files
+            in
+            ( { model | files = files }, Cmd.map FilesMsg cmd )
 
         JumpTo elementId ->
             ( model
@@ -161,12 +182,16 @@ update msg model =
             ( model, Cmd.none )
 
         StreamOpened ->
-            case model.current of
+            let
+                opened =
+                    { model | auth = Auth.streamOpened model.auth }
+            in
+            case opened.current of
                 Just session ->
-                    resyncSession (Session.id session) model
+                    resyncSession (Session.id session) opened
 
                 Nothing ->
-                    ensureSelection model
+                    ensureSelection opened
 
         SelectSession id ->
             selectSession id model
@@ -237,6 +262,69 @@ update msg model =
 
         CommandFailed err ->
             ( setNotice Protocol.NoticeError err model, Cmd.none )
+
+        AuthMsg authMsg ->
+            let
+                ( auth, cmd, issued ) =
+                    Auth.update authMsg model.auth
+            in
+            ( { model | auth = auth }
+            , Cmd.batch
+                [ Cmd.map AuthMsg cmd
+                , case issued of
+                    Just bearer ->
+                        Ports.sessionToken (Just bearer)
+
+                    Nothing ->
+                        Cmd.none
+                ]
+            )
+
+        AuthRequired ->
+            ( signedOut (Auth.required model.auth) model, Cmd.map FilesMsg Files.cancelAll )
+
+        SessionExpired ->
+            ( signedOut (Auth.required model.auth) model
+            , Cmd.batch [ Ports.sessionToken Nothing, Cmd.map FilesMsg Files.cancelAll ]
+            )
+
+        SignOut ->
+            ( signedOut (Auth.required (Auth.init Nothing)) model
+            , Cmd.batch
+                [ Auth.logoutRequest model.auth NoOp
+                , Ports.sessionToken Nothing
+                , Cmd.map FilesMsg Files.cancelAll
+                ]
+            )
+
+
+{-| Nothing read under the old session stays on screen; the place and the
+view toggles do, for the next sign-in.
+-}
+signedOut : Auth.Auth -> Model -> Model
+signedOut auth model =
+    { model
+        | auth = auth
+        , current = Nothing
+        , sessions = []
+        , composer = Composer.init
+        , drawerOpen = False
+        , taskDrawer = Tasks.init
+        , approvals = Approvals.clear model.approvals
+        , files = Files.clear model.files
+        , notice = Nothing
+        , preferredSession =
+            case model.current of
+                Just session ->
+                    Just (Session.id session)
+
+                Nothing ->
+                    model.preferredSession
+        , loadingSession = Nothing
+        , failedSessions = []
+        , eventBuffer = []
+        , lastSeq = 0
+    }
 
 
 {-| The HTML shell owns the port; approvals add a clock while prompts are pending.
@@ -347,7 +435,7 @@ startSnapshot id model =
         , eventBuffer = []
         , lastSeq = 0
       }
-    , snapshotRequest id
+    , snapshotRequest model.auth id
     )
 
 
@@ -358,7 +446,7 @@ resyncSession id model =
         , eventBuffer = []
         , lastSeq = 0
       }
-    , snapshotRequest id
+    , snapshotRequest model.auth id
     )
 
 
@@ -372,29 +460,70 @@ selectSession id model =
                 , failedSessions = List.filter (\failedId -> failedId /= id) model.failedSessions
                 , drawerOpen = False
                 , taskDrawer = Tasks.init
+                , files = Files.clear model.files
                 , notice = Nothing
                 , collapsedRoots = model.collapsedRoots
             }
+        ( selected, cmd ) =
+            startSnapshot id cleared
     in
-    startSnapshot id cleared
+    ( selected, Cmd.batch [ cmd, Cmd.map FilesMsg Files.cancelAll ] )
 
 
-snapshotRequest : String -> Cmd Msg
-snapshotRequest id =
-    Http.get
-        { url = "/api/snapshot?session=" ++ Url.percentEncode id
-        , expect =
-            Http.expectStringResponse
-                (\result ->
-                    case result of
-                        Ok snapshot ->
-                            SnapshotLoaded id snapshot
+{-| A request the daemon refused for want of a live session, or failed.
+-}
+type RequestError
+    = Unauthorized
+    | Failed String
 
-                        Err err ->
-                            SnapshotFailed id err
-                )
-                snapshotResult
+
+apiRequest : Auth.Auth -> String -> String -> Http.Body -> Http.Expect Msg -> Cmd Msg
+apiRequest auth method url body expect =
+    Http.request
+        { method = method
+        , headers = Auth.headers auth
+        , url = url
+        , body = body
+        , expect = expect
+        , timeout = Nothing
+        , tracker = Nothing
         }
+
+
+unauthorized : (Http.Response String -> Result String a) -> Http.Response String -> Result RequestError a
+unauthorized decode response =
+    case response of
+        Http.BadStatus_ metadata _ ->
+            if metadata.statusCode == 401 then
+                Err Unauthorized
+
+            else
+                Result.mapError Failed (decode response)
+
+        _ ->
+            Result.mapError Failed (decode response)
+
+
+snapshotRequest : Auth.Auth -> String -> Cmd Msg
+snapshotRequest auth id =
+    apiRequest auth
+        "GET"
+        ("/api/snapshot?session=" ++ Url.percentEncode id)
+        Http.emptyBody
+        (Http.expectStringResponse
+            (\result ->
+                case result of
+                    Ok snapshot ->
+                        SnapshotLoaded id snapshot
+
+                    Err Unauthorized ->
+                        SessionExpired
+
+                    Err (Failed err) ->
+                        SnapshotFailed id err
+            )
+            (unauthorized snapshotResult)
+        )
 
 
 snapshotResult : Http.Response String -> Result String Protocol.Snapshot
@@ -423,23 +552,26 @@ decodeSnapshotBody body =
         |> Result.andThen Protocol.decodeSnapshot
 
 
-commandRequest : Protocol.Command -> Cmd Msg
-commandRequest cmd =
-    Http.post
-        { url = "/api/command"
-        , body = Http.jsonBody (Protocol.encodeCommand cmd)
-        , expect =
-            Http.expectStringResponse
-                (\result ->
-                    case result of
-                        Ok _ ->
-                            CommandSent
+commandRequest : Auth.Auth -> Protocol.Command -> Cmd Msg
+commandRequest auth cmd =
+    apiRequest auth
+        "POST"
+        "/api/command"
+        (Http.jsonBody (Protocol.encodeCommand cmd))
+        (Http.expectStringResponse
+            (\result ->
+                case result of
+                    Ok _ ->
+                        CommandSent
 
-                        Err err ->
-                            CommandFailed err
-                )
-                commandResult
-        }
+                    Err Unauthorized ->
+                        SessionExpired
+
+                    Err (Failed err) ->
+                        CommandFailed err
+            )
+            (unauthorized commandResult)
+        )
 
 
 commandResult : Http.Response String -> Result String ()
@@ -551,7 +683,7 @@ sendPrompt mode model =
                     cmd =
                         Protocol.command (Session.id session) (Protocol.Prompt draft routingMode)
                 in
-                ( { model | composer = Composer.init }, commandRequest cmd )
+                ( { model | composer = Composer.init }, commandRequest model.auth cmd )
 
 
 sendAction : Protocol.CommandAction -> Model -> ( Model, Cmd Msg )
@@ -565,7 +697,7 @@ sendAction action model =
                 cmd =
                     Protocol.command (Session.id session) action
             in
-            ( model, commandRequest cmd )
+            ( model, commandRequest model.auth cmd )
 
 
 handleServerEvent : Protocol.ServerEvent -> Model -> ( Model, Cmd Msg )
@@ -1077,6 +1209,15 @@ taskButtonLabel model =
 {-| Render the application shell. -}
 view : Model -> Html Msg
 view model =
+    if Auth.isSignedOut model.auth then
+        Html.map AuthMsg (Auth.view model.auth)
+
+    else
+        viewApp model
+
+
+viewApp : Model -> Html Msg
+viewApp model =
     div [ class "app" ]
         [ viewHeader model
         , viewNotice model.notice
@@ -1087,7 +1228,7 @@ view model =
                 [ viewBreadcrumb model
                 , case model.current of
                     Just session ->
-                        lazy4 viewTranscript model.thinkingExpanded model.toolsExpanded model.approvals session
+                        lazy5 viewTranscript model.thinkingExpanded model.toolsExpanded model.approvals session model.files
 
                     Nothing ->
                         viewEmpty model
@@ -1095,11 +1236,12 @@ view model =
             ]
         , viewPendingBar model
         , viewComposer model
+        , Html.map FilesMsg (lazy Files.viewer model.files)
         ]
 
 
-viewTranscript : Bool -> Bool -> Approvals.Model -> Session.Session -> Html Msg
-viewTranscript thinkingExpanded toolsExpanded approvals session =
+viewTranscript : Bool -> Bool -> Approvals.Model -> Session.Session -> Files.Model -> Html Msg
+viewTranscript thinkingExpanded toolsExpanded approvals session files =
     let
         records =
             Session.messages session
@@ -1118,10 +1260,22 @@ viewTranscript thinkingExpanded toolsExpanded approvals session =
     in
     Transcript.view thinkingExpanded
         toolsExpanded
-        { record = feed.record >> Html.map ApprovalsMsg
-        , unrecorded = List.map (Tuple.mapSecond (Html.map ApprovalsMsg)) feed.unrecorded
+        { record = feed.record
+        , unrecorded = feed.unrecorded
         }
+        files
         session
+        |> Html.map transcriptMsg
+
+
+transcriptMsg : Transcript.Msg -> Msg
+transcriptMsg msg =
+    case msg of
+        Transcript.ApprovalMsg approvalsMsg ->
+            ApprovalsMsg approvalsMsg
+
+        Transcript.FileMsg filesMsg ->
+            FilesMsg filesMsg
 
 
 {-| Points at pending prompts the reader cannot see: one in this feed but
@@ -1377,6 +1531,18 @@ headerButtons model =
         [ text (if model.toolsExpanded then "Hide tool output" else "Show tool output") ]
     ]
         ++ actions
+        ++ (if Auth.canSignOut model.auth then
+                [ button
+                    [ class "button sign-out"
+                    , attribute "type" "button"
+                    , onClick SignOut
+                    ]
+                    [ text "Sign out" ]
+                ]
+
+            else
+                []
+           )
 
 
 viewElsewhereBadge : Model -> List (Html Msg)

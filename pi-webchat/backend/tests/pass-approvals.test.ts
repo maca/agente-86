@@ -6,6 +6,7 @@ import { get as httpGet, type IncomingMessage } from "node:http";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
+import { hashPassword } from "../src/auth.ts";
 import { pidNamespace } from "../src/approval-links.ts";
 import {
   decodeGateEvent,
@@ -15,7 +16,20 @@ import {
   type Approval,
 } from "../src/pass-approvals.ts";
 
-const TOKEN = "approval-test-token";
+const PASSWORD = "approval-test-password";
+const PASSWORD_HASH = await hashPassword(PASSWORD, { N: 2 ** 14 });
+// The bearer of the fixture's login; each fixture signs in afresh.
+let TOKEN = "";
+
+async function login(base: string): Promise<string> {
+  const response = await fetch(`${base}/api/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ password: PASSWORD }),
+  });
+  assert.equal(response.status, 200);
+  return ((await response.json()) as { token: string }).token;
+}
 const HOST = "coatlicue.tail.internal";
 
 async function waitFor(predicate: () => boolean, message: string): Promise<void> {
@@ -183,12 +197,13 @@ async function fixture(known = true): Promise<Fixture> {
     port: 0,
     sockPath: join(dir, "daemon.sock"),
     staticDir: join(dir, "static"),
-    token: TOKEN,
+    passwordHash: PASSWORD_HASH,
     passScopes: [scopeDir],
     passSshHost: HOST,
     passGateSock: gate.sockPath,
     passRetryMs: 20,
   });
+  TOKEN = await login(`http://127.0.0.1:${daemon.port}`);
   return {
     daemon,
     gate,
@@ -735,11 +750,12 @@ test("an extension cannot hand the daemon an approval record", async () => {
   }
 });
 
-test("approvals stay off unless configured, and refuse to run without a token", async () => {
+test("approvals stay off unless configured, and refuse to run without a password", async () => {
   const dir = await realpath(await mkdtemp(join(process.cwd(), ".pi-approvals-test-")));
   try {
-    const daemon = await startDaemon({ port: 0, sockPath: join(dir, "d.sock"), staticDir: dir, token: TOKEN });
+    const daemon = await startDaemon({ port: 0, sockPath: join(dir, "d.sock"), staticDir: dir, passwordHash: PASSWORD_HASH });
     try {
+      TOKEN = await login(`http://127.0.0.1:${daemon.port}`);
       assert.equal(daemon.approvals, undefined);
       const response = await fetch(`http://127.0.0.1:${daemon.port}/api/approval`, {
         method: "POST",
@@ -751,12 +767,12 @@ test("approvals stay off unless configured, and refuse to run without a token", 
       await daemon.close();
     }
     const base = { port: 0, sockPath: join(dir, "e.sock"), staticDir: dir };
-    await assert.rejects(startDaemon({ ...base, token: TOKEN, passScopes: [dir] }), /--pass-ssh-host/);
-    await assert.rejects(startDaemon({ ...base, token: TOKEN, passSshHost: HOST }), /--pass-scope/);
-    await assert.rejects(startDaemon({ ...base, noToken: true, passScopes: [dir], passSshHost: HOST }), /token/);
-    await assert.rejects(startDaemon({ ...base, token: TOKEN, passScopes: ["relative"], passSshHost: HOST }), /absolute/);
-    await assert.rejects(startDaemon({ ...base, token: TOKEN, passScopes: [join(dir, "missing")], passSshHost: HOST }));
-    await assert.rejects(startDaemon({ ...base, token: TOKEN, passScopes: [dir], passSshHost: "host; reboot" }), /SSH host/);
+    await assert.rejects(startDaemon({ ...base, passwordHash: PASSWORD_HASH, passScopes: [dir] }), /--pass-ssh-host/);
+    await assert.rejects(startDaemon({ ...base, passwordHash: PASSWORD_HASH, passSshHost: HOST }), /--pass-scope/);
+    await assert.rejects(startDaemon({ ...base, passScopes: [dir], passSshHost: HOST }), /password file/);
+    await assert.rejects(startDaemon({ ...base, passwordHash: PASSWORD_HASH, passScopes: ["relative"], passSshHost: HOST }), /absolute/);
+    await assert.rejects(startDaemon({ ...base, passwordHash: PASSWORD_HASH, passScopes: [join(dir, "missing")], passSshHost: HOST }));
+    await assert.rejects(startDaemon({ ...base, passwordHash: PASSWORD_HASH, passScopes: [dir], passSshHost: "host; reboot" }), /SSH host/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

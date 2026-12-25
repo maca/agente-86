@@ -141,7 +141,7 @@ selectionTests =
     , test "a finished child is read-only, hides unsupported controls, and shows its final status" <| \_ ->
         let
             ( initial, _ ) =
-                App.init { sessionId = Nothing }
+                App.init { sessionId = Nothing, token = Nothing }
 
             afterSessions =
                 sendEvent finishedSessionsJson initial
@@ -352,7 +352,7 @@ queueTests =
 
 emptyModel : App.Model
 emptyModel =
-    Tuple.first (App.init { sessionId = Nothing })
+    Tuple.first (App.init { sessionId = Nothing, token = Nothing })
 
 
 sessionsModel : App.Model

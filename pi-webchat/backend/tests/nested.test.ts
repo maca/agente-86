@@ -21,7 +21,6 @@ async function daemonFixture(): Promise<{ daemon: Daemon; dir: string; base: str
     port: 0,
     sockPath: join(dir, "daemon.sock"),
     staticDir: join(dir, "static"),
-    noToken: true,
     endedTtlMs: 1000,
   });
   return { daemon, dir, base: `http://127.0.0.1:${daemon.port}` };

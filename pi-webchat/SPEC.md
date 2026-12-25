@@ -15,12 +15,13 @@ frontend/src/PiWebchat/      public modules: Protocol, Session, App, Transcript,
                              Composer, Tool, Markdown, Highlight, Diff, Ansi
 frontend/src/PiWebchat/Internal/  implementation modules (parsers, highlights,
                              diff algorithm, view helpers)
-frontend/static/index.html   page shell, EventSource glue -> port serverEvent
+frontend/static/index.html   page shell, fetch-based SSE glue -> port serverEvent
 frontend/static/styles.css   mobile-first styles
 tests/                       elm-test modules
 review/                      elm-review config
 backend/src/protocol.ts      shared wire types
 backend/src/daemon.ts        host daemon: HTTP + SSE + unix socket ingest
+backend/src/auth.ts          password hash, in-memory sessions, login backoff
 backend/src/extension.ts     pi extension: attached to a running session
 backend/tests/               node --test
 ```
@@ -47,10 +48,27 @@ Browser ↔ daemon over same-origin HTTP.
 - `GET /api/snapshot?session=<id>` returns a Snapshot.
 - `POST /api/command` with a Command JSON returns `{"ok":true}` or
   `{"ok":false,"error":"..."}` (HTTP 400/500 allowed).
-- Auth: daemon has an optional token (`--token`, `--token-file <path>`,
-  `PI_WEBCHAT_TOKEN`, or config).
-  `GET /?t=<token>` sets an HttpOnly SameSite=Strict cookie and redirects to
-  `/`. Requests without valid cookie/bearer get 401 (`--no-token` disables).
+- Auth: the daemon holds one password as a scrypt hash line
+  (`scrypt$N$r$p$<salt b64>$<hash b64>`, from `pi-webchat-hash-password`) in
+  `--password-file PATH`; `--no-password` serves everyone instead (pass
+  approvals refuse to start that way). The shell and its assets are public.
+  - `POST /api/login` with `{"password":"..."}` (JSON, same origin) returns
+    `{"token","expiresAt"}`; 401 on a wrong password, 429 with `Retry-After`
+    while locked out (each consecutive failure doubles a daemon-wide lock from
+    1 s, capped at 60 s, forgotten after 15 quiet minutes).
+  - Every other `/api/*` request, the stream included, needs
+    `Authorization: Bearer <token>` and gets 401 with `WWW-Authenticate: Bearer`
+    otherwise. No cookie is ever set.
+  - Sessions are opaque random tokens in the daemon's memory (a restart signs
+    everyone out). One ends after `--session-idle` seconds without use
+    (default 900) or `--session-max-age` seconds after login (default 172800),
+    whichever comes first; the daemon then closes its stream.
+  - Use renews it: every request except the stream and its keepalives.
+    `POST /api/session/touch` renews it on its own and returns `{"ok","expiresAt"}`;
+    the page sends one on user input at most once a minute.
+  - `POST /api/logout` ends the session and closes its stream.
+  - The page keeps the token in `sessionStorage` and reads the stream with
+    `fetch`, since `EventSource` cannot send the header.
 
 ### Types (JSON)
 

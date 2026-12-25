@@ -108,10 +108,10 @@ stateTests =
     [ test "a decision is in flight until answered, and only once" <| \_ ->
         let
             ( deciding, _ ) =
-                Approvals.update (Approvals.Decide warm Allow) (withPrompts [ warm ])
+                Approvals.update [] (Approvals.Decide warm Allow) (withPrompts [ warm ])
 
             ( again, _ ) =
-                Approvals.update (Approvals.Decide warm Deny) deciding
+                Approvals.update [] (Approvals.Decide warm Deny) deciding
         in
         Expect.all
             [ \model -> Expect.equal [ "a1" ] model.deciding
@@ -124,10 +124,10 @@ stateTests =
                 withPrompts [ cold ]
 
             ( approved, _ ) =
-                Approvals.update (Approvals.Decide cold Allow) model
+                Approvals.update [] (Approvals.Decide cold Allow) model
 
             ( dismissed, _ ) =
-                Approvals.update (Approvals.Decide cold Deny) model
+                Approvals.update [] (Approvals.Decide cold Deny) model
         in
         Expect.all
             [ \_ -> Expect.equal [] approved.deciding
@@ -137,13 +137,13 @@ stateTests =
     , test "a successful decision removes the prompt; a failure keeps it and reports" <| \_ ->
         let
             ( deciding, _ ) =
-                Approvals.update (Approvals.Decide warm Allow) (withPrompts [ warm, cold ])
+                Approvals.update [] (Approvals.Decide warm Allow) (withPrompts [ warm, cold ])
 
             ( done, _ ) =
-                Approvals.update (Approvals.Decided "a1" Allow (Ok ())) deciding
+                Approvals.update [] (Approvals.Decided "a1" Allow (Ok ())) deciding
 
             ( failed, _ ) =
-                Approvals.update (Approvals.Decided "a1" Allow (Err "prompt is gone or already decided")) deciding
+                Approvals.update [] (Approvals.Decided "a1" Allow (Err "prompt is gone or already decided")) deciding
         in
         Expect.all
             [ \_ -> Expect.equal [ cold ] (Approvals.prompts done)
@@ -156,7 +156,7 @@ stateTests =
     , test "the daemon's list replaces local state and forgets decisions for vanished prompts" <| \_ ->
         let
             ( deciding, _ ) =
-                Approvals.update (Approvals.Decide warm Allow) (withPrompts [ warm ])
+                Approvals.update [] (Approvals.Decide warm Allow) (withPrompts [ warm ])
         in
         Approvals.setPrompts [ cold ] deciding
             |> Expect.all
@@ -188,7 +188,7 @@ viewTests =
                 , Query.hasNot [ Selector.tag "input" ]
                 ]
     , test "buttons are disabled while a decision is in flight" <| \_ ->
-        Approvals.update (Approvals.Decide warm Allow) (withPrompts [ warm ])
+        Approvals.update [] (Approvals.Decide warm Allow) (withPrompts [ warm ])
             |> Tuple.first
             |> (\model -> Approvals.card model (Just "s1") warm)
             |> Query.fromHtml
@@ -211,21 +211,21 @@ viewTests =
                 , Query.hasNot [ Selector.tag "textarea" ]
                 ]
     , test "a cold notice counts down to its expiry once the clock ticks" <| \_ ->
-        Approvals.update (Approvals.Tick (Time.millisToPosix (cold.expiresAt - 299500))) (withPrompts [ cold ])
+        Approvals.update [] (Approvals.Tick (Time.millisToPosix (cold.expiresAt - 299500))) (withPrompts [ cold ])
             |> Tuple.first
             |> (\model -> Approvals.card model Nothing cold)
             |> Query.fromHtml
             |> Query.find [ Selector.class "approval-expiry" ]
             |> Query.has [ Selector.text "expires in 4:59" ]
     , test "the countdown stops at zero" <| \_ ->
-        Approvals.update (Approvals.Tick (Time.millisToPosix (cold.expiresAt + 5000))) (withPrompts [ cold ])
+        Approvals.update [] (Approvals.Tick (Time.millisToPosix (cold.expiresAt + 5000))) (withPrompts [ cold ])
             |> Tuple.first
             |> (\model -> Approvals.card model Nothing cold)
             |> Query.fromHtml
             |> Query.find [ Selector.class "approval-expiry" ]
             |> Query.has [ Selector.text "expires in 0:00" ]
     , test "a failed decision is shown" <| \_ ->
-        Approvals.update (Approvals.Decided "a1" Allow (Err "gate is unreachable")) (withPrompts [ warm ])
+        Approvals.update [] (Approvals.Decided "a1" Allow (Err "gate is unreachable")) (withPrompts [ warm ])
             |> Tuple.first
             |> (\model -> Approvals.card model (Just "s1") warm)
             |> Query.fromHtml
@@ -319,10 +319,10 @@ feedTests =
     , test "an answer given here shows until pi records the outcome" <| \_ ->
         let
             ( deciding, _ ) =
-                Approvals.update (Approvals.Decide warm Deny) (withPrompts [ warm ])
+                Approvals.update [] (Approvals.Decide warm Deny) (withPrompts [ warm ])
 
             ( done, _ ) =
-                Approvals.update (Approvals.Decided "a1" Deny (Ok ())) deciding
+                Approvals.update [] (Approvals.Decided "a1" Deny (Ok ())) deciding
         in
         renderRecord done "s1" [ pendingRecord "a1" ] (pendingRecord "a1")
             |> Query.find [ Selector.class "approval-record-outcome" ]

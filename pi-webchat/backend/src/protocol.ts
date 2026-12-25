@@ -1,6 +1,14 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export const MAX_FILE_BYTES = 50 * 1024 * 1024;
+export const MAX_FILE_CHUNK_BYTES = 256 * 1024;
+export const MAX_MESSAGES_PER_SESSION = 2000;
+export const MAX_FIELD_CHARS = 100_000;
+export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+export const MAX_SNAPSHOT_FRAME_BYTES = 1024 * 1024;
+export const MAX_SNAPSHOT_BUFFER_BYTES = 256 * 1024 * 1024;
+
 export function defaultSocketPath(): string {
   return join(homedir(), ".local", "state", "pi-webchat", "agent.sock");
 }
@@ -209,15 +217,44 @@ export type Command =
   | { sessionId: string; action: "model"; model: string }
   | { sessionId: string; action: "thinking"; level: string };
 
+export type FileErrorCode = "not_found" | "gone" | "too_large" | "not_a_file" | "failed";
+
+export type FileReplyFrame =
+  | { op: "fileMeta"; sessionId: string; requestId: string; name: string; mimeType: string; size: number; changed: boolean }
+  | { op: "fileChunk"; sessionId: string; requestId: string; data: string }
+  | { op: "fileEnd"; sessionId: string; requestId: string }
+  | { op: "fileError"; sessionId: string; requestId: string; code: FileErrorCode; message: string };
+
 export type ExtensionFrame =
-  | { op: "hello"; session: SessionMeta }
+  | FileReplyFrame
+  | { op: "fileOpen"; sessionId: string; requestId: string; fileId: string }
+  | { op: "fileNext"; sessionId: string; requestId: string }
+  | { op: "fileClose"; sessionId: string; requestId: string }
+  | { op: "hello"; session: SessionMeta; snapshotProtocol?: 1 }
   | { op: "snapshot"; sessionId: string; messages: WireMessage[] }
+  | { op: "snapshotStart"; sessionId: string; snapshotId: string }
+  | { op: "snapshotChunk"; sessionId: string; snapshotId: string; messages: WireMessage[] }
+  | { op: "snapshotEnd"; sessionId: string; snapshotId: string }
   | { op: "tasks"; sessionId: string; tasks: TaskRecord[] }
   | { op: "queue"; sessionId: string; queue: QueueItem[] }
   | { op: "agents"; sessionId: string; agents: AgentRecord[] }
   | { op: "approval"; sessionId: string; record: ApprovalRecord }
   | ({ op: "event"; sessionId: string } & Record<string, unknown>)
   | ({ op: "command" } & Command);
+
+export function truncateFields(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return value.length > MAX_FIELD_CHARS ? value.slice(0, MAX_FIELD_CHARS) : value;
+  if (depth > 20) return "[truncated]";
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => truncateFields(item, depth + 1));
+  const input = value as Record<string, unknown>;
+  if (input.type === "image" && typeof input.data === "string" && input.data.length > MAX_FIELD_CHARS) {
+    return { type: "text", text: `[Image omitted: base64 data exceeds ${MAX_FIELD_CHARS} characters.]` };
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(input)) result[key] = truncateFields(item, depth + 1);
+  return result;
+}
 
 export class ProtocolError extends Error {
   constructor(message: string) {
@@ -635,15 +672,35 @@ export function decodeApprovalRecord(value: unknown): ApprovalRecord | undefined
   return { phase, id, scope, kind, entry, dir, ...(action === undefined ? {} : { action }), link };
 }
 
+const fileErrorCodes = new Set<FileErrorCode>(["not_found", "gone", "too_large", "not_a_file", "failed"]);
+
 export function decodeExtensionFrame(value: unknown): ExtensionFrame {
   const input = record(value);
   const op = requiredString(input, "op");
   switch (op) {
-    case "hello":
-      return { op, session: normalizeSessionMeta(input.session) };
+    case "hello": {
+      const snapshotProtocol = numberField(input, "snapshotProtocol");
+      return {
+        op,
+        session: normalizeSessionMeta(input.session),
+        ...(snapshotProtocol === 1 ? { snapshotProtocol: 1 as const } : {}),
+      };
+    }
     case "snapshot": {
       if (!Array.isArray(input.messages)) throw new ProtocolError("messages must be an array");
       return { op, sessionId: requiredString(input, "sessionId"), messages: input.messages.map(decodeWireMessage) };
+    }
+    case "snapshotStart":
+    case "snapshotEnd":
+      return { op, sessionId: requiredString(input, "sessionId"), snapshotId: requiredString(input, "snapshotId") };
+    case "snapshotChunk": {
+      if (!Array.isArray(input.messages)) throw new ProtocolError("messages must be an array");
+      return {
+        op,
+        sessionId: requiredString(input, "sessionId"),
+        snapshotId: requiredString(input, "snapshotId"),
+        messages: input.messages.map(decodeWireMessage),
+      };
     }
     case "tasks": {
       if (!Array.isArray(input.tasks)) throw new ProtocolError("tasks must be an array");
@@ -665,6 +722,40 @@ export function decodeExtensionFrame(value: unknown): ExtensionFrame {
     }
     case "command":
       return { op, ...decodeCommand(input) };
+    case "fileOpen":
+      return { op, sessionId: requiredString(input, "sessionId"), requestId: requiredString(input, "requestId"), fileId: requiredString(input, "fileId") };
+    case "fileNext":
+    case "fileClose":
+      return { op, sessionId: requiredString(input, "sessionId"), requestId: requiredString(input, "requestId") };
+    case "fileMeta": {
+      const size = numberField(input, "size", NaN);
+      if (!Number.isSafeInteger(size) || size < 0) throw new ProtocolError("file size must be a non-negative integer");
+      if (typeof input.changed !== "boolean") throw new ProtocolError("changed must be a boolean");
+      return {
+        op,
+        sessionId: requiredString(input, "sessionId"),
+        requestId: requiredString(input, "requestId"),
+        name: requiredString(input, "name"),
+        mimeType: requiredString(input, "mimeType"),
+        size,
+        changed: input.changed,
+      };
+    }
+    case "fileChunk":
+      return { op, sessionId: requiredString(input, "sessionId"), requestId: requiredString(input, "requestId"), data: requiredText(input, "data") };
+    case "fileEnd":
+      return { op, sessionId: requiredString(input, "sessionId"), requestId: requiredString(input, "requestId") };
+    case "fileError": {
+      const code = requiredString(input, "code") as FileErrorCode;
+      if (!fileErrorCodes.has(code)) throw new ProtocolError(`unknown file error code: ${code}`);
+      return {
+        op,
+        sessionId: requiredString(input, "sessionId"),
+        requestId: requiredString(input, "requestId"),
+        code,
+        message: requiredText(input, "message"),
+      };
+    }
     case "approval": {
       const record = decodeApprovalRecord(input.record);
       if (!record) throw new ProtocolError("invalid approval record");

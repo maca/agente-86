@@ -3,7 +3,6 @@ import { createConnection, createServer as createNetServer, type Socket } from "
 import { chmod, lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { timingSafeEqual } from "node:crypto";
 import {
   allCapabilities,
   decodeAgentRecord,
@@ -16,12 +15,18 @@ import {
   decodeToolState,
   decodeWireMessage,
   encodeExtensionFrame,
+  MAX_FIELD_CHARS,
+  MAX_FRAME_BYTES,
+  MAX_MESSAGES_PER_SESSION,
+  MAX_SNAPSHOT_BUFFER_BYTES,
   normalizeSessionMeta,
   ProtocolError,
   readOnlyCapabilities,
+  truncateFields,
   type AgentRecord,
   type ApprovalRecord,
   type Command,
+  type ExtensionFrame,
   type QueueItem,
   type ServerEvent,
   type SessionCapabilities,
@@ -34,13 +39,13 @@ import {
 import { agentNamePrefix } from "./agents.ts";
 import { ApprovalError, PassApprovals, promptKey, resolvePassScopes, type Approval, type Resolution } from "./pass-approvals.ts";
 import { approvalTargets, pidNamespace, type ApprovalTarget, type LinkableSession } from "./approval-links.ts";
+import { LoginLimiter, parsePasswordHash, SessionTable, verifyPassword, type PasswordHash } from "./auth.ts";
+import { FileTransfers } from "./daemon-files.ts";
 
-export const MAX_MESSAGES_PER_SESSION = 2000;
+export { MAX_FIELD_CHARS, MAX_FRAME_BYTES, MAX_MESSAGES_PER_SESSION };
 export const MAX_QUEUE_ITEMS = 100;
-export const MAX_FIELD_CHARS = 100_000;
 export const DEFAULT_ENDED_TTL_MS = 5 * 60_000;
 export const MAX_ENDED_CHILDREN = 50;
-const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_HTTP_BODY = 1024 * 1024;
 
 export interface SessionState {
@@ -56,15 +61,7 @@ export interface SessionState {
 
 type EventListener = (event: ServerEvent) => void;
 
-function truncated(value: unknown, depth = 0): unknown {
-  if (typeof value === "string") return value.length > MAX_FIELD_CHARS ? value.slice(0, MAX_FIELD_CHARS) : value;
-  if (depth > 20) return "[truncated]";
-  if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((item) => truncated(item, depth + 1));
-  const result: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value)) result[key] = truncated(item, depth + 1);
-  return result;
-}
+const truncated = truncateFields;
 
 function messageBlocks(message: WireMessage): Record<string, unknown>[] {
   if (Array.isArray(message.content)) {
@@ -282,7 +279,7 @@ export class SessionHub {
     return next;
   }
 
-  setMeta(sessionId: string, value: unknown): SessionMeta {
+  private updateMeta(sessionId: string, value: unknown): SessionState {
     const state = this.ensure(sessionId);
     let incoming = metaWithId(value, sessionId);
     incoming = this.preserveLifecycle(state, incoming);
@@ -292,21 +289,26 @@ export class SessionHub {
     }
     state.meta = incoming;
     if (incoming.status !== "ended") state.endedAt = undefined;
+    return state;
+  }
+
+  setMeta(sessionId: string, value: unknown): SessionMeta {
+    const state = this.updateMeta(sessionId, value);
     this.emitSession(sessionId, { t: "meta", meta: state.meta });
     this.emitSessions();
     return state.meta;
   }
 
-  setMessages(sessionId: string, messages: unknown[]): void {
-    const isNew = !this.sessions.has(sessionId);
-    const state = this.ensure(sessionId);
+  setMessages(sessionId: string, messages: unknown[], meta?: unknown, publish = true): void {
+    const state = meta === undefined ? this.ensure(sessionId) : this.updateMeta(sessionId, meta);
     state.messages = messages.slice(-MAX_MESSAGES_PER_SESSION).map((message) => truncated(decodeWireMessage(message)) as WireMessage);
     state.partial = null;
     state.tools = [];
     state.tasks = [];
     state.queue = [];
     state.seq += 1;
-    if (isNew) this.emitSessions();
+    if (meta !== undefined) this.emitSession(sessionId, { t: "meta", meta: state.meta });
+    if (publish) this.emitSessions();
   }
 
   setTasks(sessionId: string, tasks: unknown[]): TaskRecord[] {
@@ -558,10 +560,15 @@ export interface DaemonOptions {
   port?: number;
   host?: string;
   sockPath?: string;
-  token?: string;
-  tokenFile?: string;
   staticDir?: string;
-  noToken?: boolean;
+  /** A `scrypt$…` hash line; with neither this nor passwordFile the UI is unauthenticated. */
+  passwordHash?: string;
+  passwordFile?: string;
+  sessionIdleMs?: number;
+  sessionMaxAgeMs?: number;
+  /** How often expired sessions are dropped and their streams closed. */
+  sessionSweepMs?: number;
+  loginBackoffMs?: number;
   endedTtlMs?: number;
   maxEndedChildren?: number;
   maintenanceIntervalMs?: number;
@@ -572,6 +579,10 @@ export interface DaemonOptions {
   passScopeSalt?: string;
   passGateSock?: string;
   passRetryMs?: number;
+  /** Time allowed for the extension's first file reply and each requested chunk. */
+  fileTimeoutMs?: number;
+  fileStallMs?: number;
+  maxFileTransfers?: number;
 }
 
 export interface Daemon {
@@ -583,20 +594,34 @@ export interface Daemon {
   close(): Promise<void>;
 }
 
-async function resolveToken(options: DaemonOptions): Promise<string> {
-  if (options.noToken) return "";
-  if (options.tokenFile) {
+interface PendingHello {
+  sessionId: string;
+  session: SessionMeta;
+}
+
+interface PendingSnapshot {
+  sessionId: string;
+  snapshotId: string;
+  messages: WireMessage[];
+  buffered: ExtensionFrame[];
+  bytes: number;
+}
+
+async function resolvePassword(options: DaemonOptions): Promise<PasswordHash | undefined> {
+  if (options.passwordFile) {
     let raw: string;
     try {
-      raw = await readFile(options.tokenFile, "utf8");
+      raw = await readFile(options.passwordFile, "utf8");
     } catch (error) {
-      throw new Error(`cannot read token file ${options.tokenFile}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new Error(`cannot read password file ${options.passwordFile}: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const token = raw.trim();
-    if (!token) throw new Error(`token file ${options.tokenFile} is empty`);
-    return token;
+    try {
+      return parsePasswordHash(raw);
+    } catch (error) {
+      throw new Error(`password file ${options.passwordFile}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
-  return options.token ?? process.env.PI_WEBCHAT_TOKEN ?? "";
+  return options.passwordHash === undefined ? undefined : parsePasswordHash(options.passwordHash);
 }
 
 function probeSocket(sockPath: string): Promise<boolean> {
@@ -623,31 +648,9 @@ async function removeStaleSocket(sockPath: string): Promise<void> {
   await rm(sockPath, { force: true });
 }
 
-function safeEqual(left: string, right: string): boolean {
-  const a = Buffer.from(left);
-  const b = Buffer.from(right);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-function cookies(header: string | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const part of header?.split(";") ?? []) {
-    const index = part.indexOf("=");
-    if (index < 0) continue;
-    const key = part.slice(0, index).trim();
-    const value = part.slice(index + 1).trim();
-    try {
-      result[key] = decodeURIComponent(value);
-    } catch {
-      result[key] = value;
-    }
-  }
-  return result;
-}
-
-function json(response: ServerResponse, status: number, value: unknown): void {
+function json(response: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}): void {
   const body = JSON.stringify(value);
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) });
+  response.writeHead(status, { ...headers, "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) });
   response.end(body);
 }
 
@@ -683,11 +686,11 @@ function closeServer(server: Server | ReturnType<typeof createNetServer>): Promi
   return new Promise((resolveClose) => server.close(() => resolveClose()));
 }
 
-async function passApprovals(options: DaemonOptions, token: string): Promise<PassApprovals | undefined> {
+async function passApprovals(options: DaemonOptions, authenticated: boolean): Promise<PassApprovals | undefined> {
   const dirs = options.passScopes ?? [];
   if (dirs.length === 0 && !options.passSshHost) return undefined;
   if (dirs.length === 0 || !options.passSshHost) throw new Error("pass approvals need both --pass-scope and --pass-ssh-host");
-  if (!token) throw new Error("pass approvals need a token; refusing to expose them unauthenticated");
+  if (!authenticated) throw new Error("pass approvals need a password file; refusing to expose them unauthenticated");
   return new PassApprovals({
     scopes: await resolvePassScopes(dirs, options.passScopeSalt ?? ""),
     sshHost: options.passSshHost,
@@ -775,14 +778,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
   const host = options.host ?? "127.0.0.1";
   const sockPath = options.sockPath ?? defaultSocketPath();
   const staticDir = options.staticDir ?? resolve("frontend/static");
-  const token = await resolveToken(options);
-  const approvals = await passApprovals(options, token);
+  const password = await resolvePassword(options);
+  const sessions = new SessionTable({ idleMs: options.sessionIdleMs, maxAgeMs: options.sessionMaxAgeMs });
+  const limiter = new LoginLimiter({ baseDelayMs: options.loginBackoffMs });
+  let loginInFlight = false;
+  const approvals = await passApprovals(options, password !== undefined);
   const httpServer = createHttpServer();
   const extensionServer = createNetServer();
   const socketSessions = new Map<Socket, Set<string>>();
   const sessionOwner = new Map<string, Socket>();
   const extensionSockets = new Set<Socket>();
-  const sseClients = new Map<ServerResponse, ReturnType<typeof setInterval>>();
+  const pendingHellos = new Map<Socket, PendingHello>();
+  const pendingSnapshots = new Map<Socket, PendingSnapshot>();
+  const fileTransfers = new FileTransfers({ timeoutMs: options.fileTimeoutMs, stallMs: options.fileStallMs, maxConcurrent: options.maxFileTransfers });
+  const sseClients = new Map<ServerResponse, { keepalive: ReturnType<typeof setInterval>; token?: string }>();
   const httpSockets = new Set<Socket>();
   let closed = false;
 
@@ -809,6 +818,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
   function release(socket: Socket, sessionId: string, markOffline: boolean): void {
     if (sessionOwner.get(sessionId) === socket) sessionOwner.delete(sessionId);
     socketSessions.get(socket)?.delete(sessionId);
+    fileTransfers.closeSession(sessionId, socket);
     if (markOffline && !sessionOwner.has(sessionId)) hub.offline(sessionId);
     publishApprovals();
   }
@@ -826,40 +836,133 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     return true;
   }
 
-  function handleFrame(socket: Socket, frame: ReturnType<typeof decodeFrameLine>): void {
+  function discardSnapshot(socket: Socket): void {
+    pendingSnapshots.delete(socket);
+  }
+
+  function commitHello(socket: Socket, sessionId: string): void {
+    const pending = pendingHellos.get(socket);
+    if (!pending || pending.sessionId !== sessionId) return;
+    pendingHellos.delete(socket);
+    hub.setMeta(sessionId, pending.session);
+    publishApprovals();
+  }
+
+  function commitMessages(socket: Socket, sessionId: string, messages: WireMessage[]): void {
+    const pending = pendingHellos.get(socket);
+    if (pending?.sessionId === sessionId) {
+      pendingHellos.delete(socket);
+      hub.setMessages(sessionId, messages, pending.session);
+      publishApprovals();
+    } else {
+      hub.setMessages(sessionId, messages, undefined, false);
+    }
+  }
+
+  function bufferSnapshotBytes(socket: Socket, pending: PendingSnapshot, bytes: number): boolean {
+    pending.bytes += bytes;
+    if (pending.bytes <= MAX_SNAPSHOT_BUFFER_BYTES) return true;
+    discardSnapshot(socket);
+    socket.destroy();
+    return false;
+  }
+
+  function handleFrame(socket: Socket, frame: ExtensionFrame, frameBytes: number): void {
     if (frame.op === "hello") {
       const sessionId = frame.session.id;
+      discardSnapshot(socket);
       if (rejectForeign(socket, sessionId, "hello")) return;
       for (const previousId of [...(socketSessions.get(socket) ?? [])]) {
         if (previousId !== sessionId) release(socket, previousId, true);
       }
       claim(socket, sessionId);
-      hub.setMeta(sessionId, frame.session);
-      publishApprovals();
+      pendingHellos.delete(socket);
+      if (frame.snapshotProtocol === 1) {
+        pendingHellos.set(socket, { sessionId, session: frame.session });
+      } else {
+        hub.setMeta(sessionId, frame.session);
+        publishApprovals();
+      }
+      return;
+    }
+    if (frame.op === "snapshotStart") {
+      discardSnapshot(socket);
+      if (rejectNonOwner(socket, frame.sessionId, "snapshot start")) return;
+      pendingSnapshots.set(socket, {
+        sessionId: frame.sessionId,
+        snapshotId: frame.snapshotId,
+        messages: [],
+        buffered: [],
+        bytes: frameBytes,
+      });
+      return;
+    }
+    if (frame.op === "snapshotChunk" || frame.op === "snapshotEnd") {
+      const pending = pendingSnapshots.get(socket);
+      if (!pending || pending.sessionId !== frame.sessionId || pending.snapshotId !== frame.snapshotId) {
+        discardSnapshot(socket);
+        return;
+      }
+      if (rejectNonOwner(socket, frame.sessionId, "snapshot piece")) {
+        discardSnapshot(socket);
+        return;
+      }
+      if (!bufferSnapshotBytes(socket, pending, frameBytes)) return;
+      if (frame.op === "snapshotChunk") {
+        pending.messages.push(...frame.messages);
+        if (pending.messages.length > MAX_MESSAGES_PER_SESSION) {
+          pending.messages.splice(0, pending.messages.length - MAX_MESSAGES_PER_SESSION);
+        }
+        return;
+      }
+      pendingSnapshots.delete(socket);
+      commitMessages(socket, frame.sessionId, pending.messages);
+      for (const buffered of pending.buffered) handleFrame(socket, buffered, 0);
       return;
     }
     if (frame.op === "snapshot") {
+      discardSnapshot(socket);
       if (rejectNonOwner(socket, frame.sessionId, "snapshot")) return;
-      hub.setMessages(frame.sessionId, frame.messages);
+      commitMessages(socket, frame.sessionId, frame.messages);
       return;
+    }
+    const pending = pendingSnapshots.get(socket);
+    if (pending && (frame.op === "event" || frame.op === "tasks" || frame.op === "queue" || frame.op === "agents")) {
+      if (frame.op === "event" && frame.t === "removed") {
+        discardSnapshot(socket);
+        pendingHellos.delete(socket);
+      } else {
+        if (rejectNonOwner(socket, frame.sessionId, "buffered frame")) return;
+        if (!bufferSnapshotBytes(socket, pending, frameBytes)) return;
+        pending.buffered.push(frame);
+        return;
+      }
     }
     if (frame.op === "tasks") {
       if (rejectNonOwner(socket, frame.sessionId, "tasks")) return;
+      commitHello(socket, frame.sessionId);
       hub.setTasks(frame.sessionId, frame.tasks);
       return;
     }
     if (frame.op === "queue") {
       if (rejectNonOwner(socket, frame.sessionId, "queue")) return;
+      commitHello(socket, frame.sessionId);
       hub.setQueue(frame.sessionId, frame.queue);
       return;
     }
     if (frame.op === "agents") {
       if (rejectNonOwner(socket, frame.sessionId, "agents")) return;
+      commitHello(socket, frame.sessionId);
       hub.setAgents(frame.sessionId, frame.agents);
       return;
     }
-    if (frame.op === "command" || frame.op === "approval") return;
+    if (frame.op === "fileMeta" || frame.op === "fileChunk" || frame.op === "fileEnd" || frame.op === "fileError") {
+      fileTransfers.handle(socket, frame);
+      return;
+    }
+    if (frame.op === "command" || frame.op === "approval" || frame.op === "fileOpen" || frame.op === "fileNext" || frame.op === "fileClose") return;
     if (rejectNonOwner(socket, frame.sessionId, "event")) return;
+    commitHello(socket, frame.sessionId);
     hub.applyEvent(frame.sessionId, frame);
     if (frame.t === "removed") release(socket, frame.sessionId, false);
     else if (frame.t === "meta") publishApprovals();
@@ -871,24 +974,30 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let buffer = "";
     socket.on("data", (chunk: string) => {
       buffer += chunk;
-      if (Buffer.byteLength(buffer) > MAX_FRAME_BYTES) {
-        socket.destroy();
-        return;
-      }
       let newline = buffer.indexOf("\n");
       while (newline >= 0) {
         const line = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
-        try {
-          if (line.trim()) handleFrame(socket, decodeFrameLine(line));
-        } catch {
-          // A malformed extension frame must not take down the daemon.
+        const frameBytes = Buffer.byteLength(line) + 1;
+        if (frameBytes > MAX_FRAME_BYTES) {
+          socket.destroy();
+          return;
         }
+        try {
+          if (line.trim()) handleFrame(socket, decodeFrameLine(line), frameBytes);
+        } catch {
+          fileTransfers.rejectMalformed(socket, line);
+        }
+        if (socket.destroyed) return;
         newline = buffer.indexOf("\n");
       }
+      if (Buffer.byteLength(buffer) > MAX_FRAME_BYTES) socket.destroy();
     });
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {
+      discardSnapshot(socket);
+      pendingHellos.delete(socket);
+      fileTransfers.closeSocket(socket);
       for (const sessionId of [...(socketSessions.get(socket) ?? [])]) release(socket, sessionId, true);
       socketSessions.delete(socket);
       extensionSockets.delete(socket);
@@ -1011,31 +1120,98 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     }
   }
 
-  function authorized(request: IncomingMessage): boolean {
-    if (!token) return true;
-    const bearer = request.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
-    if (bearer && safeEqual(bearer, token)) return true;
-    const cookieToken = cookies(request.headers.cookie).piwebchat_token;
-    return Boolean(cookieToken && safeEqual(cookieToken, token));
+  function bearer(request: IncomingMessage): string | undefined {
+    return request.headers.authorization?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+  }
+
+  function closeStreams(stale: (token: string) => boolean): void {
+    fileTransfers.closeStale(stale);
+    let closedAny = false;
+    for (const [response, client] of sseClients) {
+      if (client.token === undefined || !stale(client.token)) continue;
+      clearInterval(client.keepalive);
+      sseClients.delete(response);
+      response.end();
+      closedAny = true;
+    }
+    if (closedAny && sseClients.size === 0) approvals?.stop();
+  }
+
+  async function handleLogin(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const noStore = { "cache-control": "no-store" };
+    if (!password) {
+      json(response, 404, { ok: false, error: "authentication is not enabled" }, noStore);
+      return;
+    }
+    if (!sameOrigin(request) || !/^application\/json\b/i.test(request.headers["content-type"] ?? "")) {
+      json(response, 403, { ok: false, error: "cross-origin or non-JSON login refused" }, noStore);
+      return;
+    }
+    const wait = limiter.retryAfter();
+    if (wait > 0 || loginInFlight) {
+      json(response, 429, { ok: false, error: "too many attempts; try again later" }, { ...noStore, "retry-after": String(Math.max(1, Math.ceil(wait / 1000))) });
+      return;
+    }
+    loginInFlight = true;
+    try {
+      let supplied: unknown;
+      try {
+        supplied = (JSON.parse(await body(request)) as Record<string, unknown> | null)?.password;
+      } catch {
+        supplied = undefined;
+      }
+      if (typeof supplied !== "string" || !(await verifyPassword(supplied, password))) {
+        limiter.failed();
+        json(response, 401, { ok: false, error: "wrong password" }, noStore);
+        return;
+      }
+      limiter.succeeded();
+      json(response, 200, sessions.create(), noStore);
+    } finally {
+      loginInFlight = false;
+    }
   }
 
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", "http://localhost");
-    if (request.method === "GET" && token && url.pathname === "/" && url.searchParams.has("t")) {
-      const supplied = url.searchParams.get("t") ?? "";
-      if (!safeEqual(supplied, token)) {
-        text(response, 401, "Unauthorized");
-        return;
-      }
-      response.writeHead(302, {
-        location: "/",
-        "set-cookie": `piwebchat_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`,
-      });
-      response.end();
+
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/main.js" || url.pathname === "/styles.css")) {
+      await serveStatic(url.pathname, response);
       return;
     }
-    if (!authorized(request)) {
-      text(response, 401, "Unauthorized");
+
+    if (request.method === "POST" && url.pathname === "/api/login") {
+      await handleLogin(request, response);
+      return;
+    }
+
+    if (!url.pathname.startsWith("/api/")) {
+      text(response, 404, "Not found");
+      return;
+    }
+
+    // The stream only checks its session; anything else a browser asks for is use.
+    const token = bearer(request);
+    if (password) {
+      const isStream = request.method === "GET" && url.pathname === "/api/stream";
+      const expiresAt = token === undefined ? undefined : isStream ? sessions.check(token) : sessions.touch(token);
+      if (expiresAt === undefined) {
+        json(response, 401, { ok: false, error: "unauthorized" }, { "www-authenticate": "Bearer" });
+        return;
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/logout") {
+      if (password && token !== undefined) {
+        sessions.delete(token);
+        closeStreams((open) => open === token);
+      }
+      json(response, 200, { ok: true });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/session/touch") {
+      json(response, 200, password && token !== undefined ? { ok: true, expiresAt: sessions.check(token) } : { ok: true });
       return;
     }
 
@@ -1049,13 +1225,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       if (approvals) response.write(`data: ${JSON.stringify(approvalsEvent(approvals))}\n\n`);
       const keepalive = setInterval(() => response.write(": keepalive\n\n"), 20_000);
       keepalive.unref();
-      sseClients.set(response, keepalive);
+      sseClients.set(response, { keepalive, token: password ? token : undefined });
       if (sseClients.size === 1) approvals?.start();
       request.on("close", () => {
         clearInterval(keepalive);
         if (!sseClients.delete(response)) return;
         if (sseClients.size === 0) approvals?.stop();
       });
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/file") {
+      const sessionId = url.searchParams.get("session");
+      const fileId = url.searchParams.get("id");
+      if (!sessionId || !fileId) {
+        json(response, 400, { ok: false, error: "session and id are required" }, { "cache-control": "no-store" });
+        return;
+      }
+      if (!hub.sessions.has(sessionId)) {
+        json(response, 404, { ok: false, error: "session not found" }, { "cache-control": "no-store" });
+        return;
+      }
+      const socket = liveOwner(sessionId);
+      if (!socket || !socket.writable) {
+        json(response, 503, { ok: false, error: "session extension is not connected" }, { "cache-control": "no-store" });
+        return;
+      }
+      fileTransfers.start(response, sessionId, fileId, socket, password ? token : undefined);
       return;
     }
 
@@ -1103,11 +1299,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       await handleApproval(request, response);
       return;
     }
-
-    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/main.js" || url.pathname === "/styles.css")) {
-      await serveStatic(url.pathname, response);
-      return;
-    }
     text(response, 404, "Not found");
   }
 
@@ -1137,6 +1328,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     hub.pruneEnded();
   }, options.maintenanceIntervalMs ?? 30_000);
   maintenance.unref();
+  const sweep = setInterval(() => {
+    sessions.prune();
+    closeStreams((token) => sessions.check(token) === undefined);
+  }, options.sessionSweepMs ?? 5_000);
+  sweep.unref();
   const address = httpServer.address();
   const port = typeof address === "object" && address ? address.port : portOption;
 
@@ -1150,10 +1346,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       if (closed) return;
       closed = true;
       clearInterval(maintenance);
+      clearInterval(sweep);
       unsubscribe();
       unsubscribeApprovals?.();
       approvals?.close();
-      for (const [response, keepalive] of sseClients) {
+      fileTransfers.close();
+      for (const [response, { keepalive }] of sseClients) {
         clearInterval(keepalive);
         response.end();
       }
@@ -1167,25 +1365,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
   };
 }
 
-function cliOptions(argv: string[]): DaemonOptions {
+function seconds(arg: string, value: string): number {
+  if (!/^[1-9]\d*$/.test(value)) throw new Error(`${arg} needs a positive whole number of seconds`);
+  return Number(value) * 1000;
+}
+
+export function cliOptions(argv: string[]): DaemonOptions {
   const options: DaemonOptions = {};
+  let noPassword = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const value = argv[index + 1];
-    if (arg === "--no-token") options.noToken = true;
+    if (arg === "--no-password") noPassword = true;
     else if (arg === "--port" && value) options.port = Number(value);
     else if (arg === "--host" && value) options.host = value;
     else if (arg === "--sock" && value) options.sockPath = value;
     else if (arg === "--static" && value) options.staticDir = value;
-    else if (arg === "--token" && value) options.token = value;
-    else if (arg === "--token-file" && value) options.tokenFile = value;
+    else if (arg === "--password-file" && value) options.passwordFile = value;
+    else if (arg === "--session-idle" && value) options.sessionIdleMs = seconds(arg, value);
+    else if (arg === "--session-max-age" && value) options.sessionMaxAgeMs = seconds(arg, value);
     else if (arg === "--pass-scope" && value) options.passScopes = [...(options.passScopes ?? []), value];
     else if (arg === "--pass-ssh-host" && value) options.passSshHost = value;
     else if (arg === "--pass-scope-salt" && value) options.passScopeSalt = value;
     else if (arg === "--pass-gate-sock" && value) options.passGateSock = value;
     else throw new Error(`unknown or incomplete argument: ${arg}`);
-    if (arg !== "--no-token" && value) index += 1;
+    if (arg !== "--no-password") index += 1;
   }
+  if (noPassword === (options.passwordFile !== undefined)) throw new Error("give exactly one of --password-file PATH or --no-password");
   return options;
 }
 

@@ -9,33 +9,448 @@
   <body>
     <div id="main"></div>
     <div id="connection-status" class="connection-status" role="status">Connecting…</div>
-    <script src="main.js?v=3"></script>
+    <script src="main.js?v=4"></script>
     <script>
+      // The bearer token lives in sessionStorage: it survives a reload, not the
+      // tab. EventSource cannot send it, so the stream is read with fetch. The
+      // stream never renews the session; user activity does, through a touch
+      // at most once a minute, or a quarter of the idle timeout when shorter.
       (function () {
-        const params = new URLSearchParams(window.location.search);
-        const app = Elm.Main.init({
+        var TOKEN_KEY = 'pi-webchat.token';
+        var touchEveryMs = 60000;
+        var params = new URLSearchParams(window.location.search);
+        var token = sessionStorage.getItem(TOKEN_KEY);
+        var app = Elm.Main.init({
           node: document.getElementById('main'),
-          flags: { sessionId: params.get('session') }
+          flags: { sessionId: params.get('session'), token: token }
         });
-        const status = document.getElementById('connection-status');
-        const es = new EventSource('/api/stream');
+        var status = document.getElementById('connection-status');
+        var controller = null;
+        var retryTimer = null;
+        var retryMs = 1000;
+        var lastTouch = 0;
+        var refused = false;
 
-        es.onopen = function () {
-          status.textContent = 'Connected';
-          status.classList.toggle('connection-lost', false);
-          app.ports.streamOpen.send('open');
-        };
-        es.onmessage = function (event) {
+        function showStatus(text, lost) {
+          status.hidden = false;
+          status.textContent = text;
+          status.classList.toggle('connection-lost', lost);
+        }
+
+        function bearer() {
+          return token ? { authorization: 'Bearer ' + token } : {};
+        }
+
+        function stop() {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+          if (controller) controller.abort();
+          controller = null;
+        }
+
+        function signedOut() {
+          stop();
+          cancelFiles();
+          if (refused) return;
+          refused = true;
+          token = null;
+          sessionStorage.removeItem(TOKEN_KEY);
+          status.hidden = true;
+          app.ports.authRequired.send('unauthorized');
+        }
+
+        function retry() {
+          showStatus('Connection lost; retrying…', true);
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(connect, retryMs);
+          retryMs = Math.min(retryMs * 2, 30000);
+        }
+
+        function dispatch(data) {
           try {
-            app.ports.serverEvent.send(JSON.parse(event.data));
+            app.ports.serverEvent.send(JSON.parse(data));
           } catch (error) {
             console.error('Could not decode server event', error);
           }
-        };
-        es.onerror = function () {
-          status.textContent = 'Connection lost; retrying…';
-          status.classList.toggle('connection-lost', true);
-        };
+        }
+
+        function read(response, mine) {
+          var reader = response.body.getReader();
+          var decoder = new TextDecoder();
+          var buffer = '';
+          var data = [];
+          function pump() {
+            return reader.read().then(function (chunk) {
+              if (chunk.done) return;
+              buffer += decoder.decode(chunk.value, { stream: true });
+              var lines = buffer.split(/\r?\n/);
+              buffer = lines.pop();
+              lines.forEach(function (line) {
+                if (line === '') {
+                  if (data.length) dispatch(data.join('\n'));
+                  data = [];
+                } else if (line.indexOf('data:') === 0) {
+                  data.push(line.slice(line.charAt(5) === ' ' ? 6 : 5));
+                }
+              });
+              if (controller === mine) return pump();
+            });
+          }
+          return pump();
+        }
+
+        function connect() {
+          stop();
+          var mine = new AbortController();
+          controller = mine;
+          fetch('/api/stream', { headers: bearer(), cache: 'no-store', signal: mine.signal })
+            .then(function (response) {
+              if (controller !== mine) return;
+              if (response.status === 401) {
+                signedOut();
+                return;
+              }
+              if (!response.ok || !response.body) throw new Error('stream HTTP ' + response.status);
+              retryMs = 1000;
+              showStatus('Connected', false);
+              app.ports.streamOpen.send('open');
+              return read(response, mine).then(function () {
+                if (controller === mine) retry();
+              });
+            })
+            .catch(function (error) {
+              if (controller === mine && error.name !== 'AbortError') retry();
+            });
+        }
+
+        function touch() {
+          if (!token || Date.now() - lastTouch < touchEveryMs) return;
+          lastTouch = Date.now();
+          fetch('/api/session/touch', { method: 'POST', headers: bearer(), cache: 'no-store' })
+            .then(function (response) {
+              if (response.status === 401 && token) signedOut();
+              if (!response.ok) return;
+              return response.json().then(function (body) {
+                if (typeof body.expiresAt === 'number') {
+                  touchEveryMs = Math.max(1000, Math.min(60000, (body.expiresAt - Date.now()) / 4));
+                }
+              });
+            })
+            .catch(function () {});
+        }
+
+        ['input', 'click', 'keydown', 'focus'].forEach(function (name) {
+          window.addEventListener(name, touch, { capture: true, passive: true });
+        });
+        window.addEventListener('scroll', touch, { passive: true });
+
+        app.ports.sessionToken.subscribe(function (next) {
+          if (next) {
+            token = next;
+            refused = false;
+            sessionStorage.setItem(TOKEN_KEY, next);
+            lastTouch = 0;
+            retryMs = 1000;
+            connect();
+            touch();
+          } else {
+            stop();
+            cancelFiles();
+            token = null;
+            sessionStorage.removeItem(TOKEN_KEY);
+            status.hidden = true;
+          }
+        });
+
+        var fileTransfers = new Map();
+        var textPreviewLimit = 1048576;
+
+        function safeFileName(name) {
+          var cleaned = String(name || '').replace(/[\u0000-\u001f\u007f-\u009f/\\]/g, '');
+          return !cleaned.trim() || cleaned === '.' || cleaned === '..' ? 'download' : cleaned;
+        }
+
+        function currentFile(file) {
+          return fileTransfers.get(file.id) === file;
+        }
+
+        function releaseFile(file) {
+          if (file.url) URL.revokeObjectURL(file.url);
+          file.url = null;
+          file.chunks = [];
+        }
+
+        function cancelFile(file) {
+          if (!file) return;
+          fileTransfers.delete(file.id);
+          file.controller.abort();
+          releaseFile(file);
+        }
+
+        function cancelFiles() {
+          Array.from(fileTransfers.values()).forEach(cancelFile);
+        }
+
+        function fileEvent(file, event) {
+          if (!currentFile(file)) return;
+          event.requestId = file.id;
+          app.ports.fileEvent.send(event);
+        }
+
+        function httpFileError(status) {
+          if (status === 410) return 'deleted';
+          if (status === 503) return 'offline';
+          if (status === 429) return 'busy';
+          if (status === 504) return 'timeout';
+          if (status === 413) return 'too-large';
+          if (status === 415) return 'not-a-file';
+          if (status === 404) return 'not-found';
+          if (status === 401) return 'unauthorized';
+          return 'failed';
+        }
+
+        function readyFile(file, event) {
+          file.ready = true;
+          event.status = 'ready';
+          event.changed = file.changed;
+          event.size = file.received;
+          fileEvent(file, event);
+        }
+
+        function allBytes(file) {
+          return new Blob(file.chunks).arrayBuffer();
+        }
+
+        function previewText(file) {
+          return allBytes(file).then(function (buffer) {
+            if (!currentFile(file)) return;
+            var decoder = new TextDecoder('utf-8', { fatal: true });
+            var decoded;
+            try {
+              decoded = decoder.decode(buffer);
+            } catch (_) {
+              readyFile(file, { preview: 'unavailable', note: 'This file is not valid UTF-8 text. Use Download to save it.' });
+              return;
+            }
+            if (decoded.indexOf('\u0000') !== -1) {
+              readyFile(file, { preview: 'unavailable', note: 'This file contains NUL bytes and is not shown as text. Use Download to save it.' });
+              return;
+            }
+            var end = Math.min(buffer.byteLength, textPreviewLimit);
+            var prefix = '';
+            if (end < buffer.byteLength) {
+              var limitEnd = end;
+              for (; end >= Math.max(0, limitEnd - 3); end -= 1) {
+                try {
+                  prefix = decoder.decode(new Uint8Array(buffer, 0, end));
+                  break;
+                } catch (_) {}
+              }
+            } else {
+              prefix = decoded;
+            }
+            readyFile(file, { preview: 'text', text: prefix, truncated: end < buffer.byteLength });
+          });
+        }
+
+        function previewPdf(file) {
+          return allBytes(file).then(function (buffer) {
+            if (!currentFile(file)) return;
+            var signature = new Uint8Array(buffer, 0, Math.min(5, buffer.byteLength));
+            var valid = signature.length === 5 && signature[0] === 37 && signature[1] === 80 && signature[2] === 68 && signature[3] === 70 && signature[4] === 45;
+            if (!valid) {
+              readyFile(file, { preview: 'unavailable', note: 'The bytes do not start with a PDF signature. Use Download to save the file.' });
+              return;
+            }
+            if (!navigator.pdfViewerEnabled) {
+              readyFile(file, { preview: 'unavailable', note: 'This browser has no inline PDF viewer. Use Download to open the PDF in another app.' });
+              return;
+            }
+            file.url = URL.createObjectURL(new Blob(file.chunks, { type: 'application/pdf' }));
+            readyFile(file, { preview: 'object', url: file.url });
+          });
+        }
+
+        function completeFile(file) {
+          if (file.received !== file.total) throw { fileCode: 'interrupted' };
+          if (file.purpose === 'download') {
+            readyFile(file, { preview: 'none' });
+            return;
+          }
+          if (file.viewer === 'text' || file.viewer === 'markdown' || file.viewer === 'source') {
+            return previewText(file);
+          }
+          if (file.viewer === 'pdf') return previewPdf(file);
+          if (file.viewer === 'image') {
+            var allowed = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'];
+            if (allowed.indexOf(file.blobType) === -1) throw { fileCode: 'failed' };
+            file.url = URL.createObjectURL(new Blob(file.chunks, { type: file.blobType }));
+            readyFile(file, { preview: 'object', url: file.url });
+            return;
+          }
+          readyFile(file, { preview: 'unavailable', note: 'This file type has no safe in-page viewer. Use Download to save it.' });
+        }
+
+        function startFile(command) {
+          cancelFiles();
+          var file = {
+            id: command.requestId,
+            sessionId: command.sessionId,
+            fileId: command.fileId,
+            purpose: command.purpose,
+            viewer: command.viewer,
+            blobType: command.blobType,
+            name: safeFileName(command.name),
+            controller: new AbortController(),
+            chunks: [],
+            received: 0,
+            total: 0,
+            changed: false,
+            ready: false,
+            url: null
+          };
+          fileTransfers.set(file.id, file);
+          var url = '/api/file?session=' + encodeURIComponent(file.sessionId) + '&id=' + encodeURIComponent(file.fileId);
+          fetch(url, { headers: bearer(), cache: 'no-store', signal: file.controller.signal })
+            .then(function (response) {
+              if (!currentFile(file)) return;
+              if (response.status === 401) {
+                cancelFile(file);
+                signedOut();
+                return;
+              }
+              if (!response.ok) {
+                return response.arrayBuffer().then(function () {
+                  throw { fileCode: httpFileError(response.status) };
+                });
+              }
+              var total = Number(response.headers.get('content-length'));
+              if (!Number.isSafeInteger(total) || total < 0) throw { fileCode: 'interrupted' };
+              file.total = total;
+              file.changed = response.headers.get('x-file-changed') === 'true';
+              fileEvent(file, { status: 'progress', received: 0, total: total });
+              if (!response.body) {
+                return response.arrayBuffer().then(function (buffer) {
+                  var bytes = new Uint8Array(buffer);
+                  file.chunks.push(bytes);
+                  file.received = bytes.byteLength;
+                  return completeFile(file);
+                });
+              }
+              var reader = response.body.getReader();
+              function pump() {
+                return reader.read().then(function (chunk) {
+                  if (!currentFile(file)) return;
+                  if (chunk.done) return completeFile(file);
+                  file.received += chunk.value.byteLength;
+                  if (file.received > file.total) throw { fileCode: 'interrupted' };
+                  file.chunks.push(chunk.value);
+                  fileEvent(file, {
+                    status: 'progress', received: file.received, total: file.total
+                  });
+                  return pump();
+                });
+              }
+              return pump();
+            })
+            .catch(function (error) {
+              if (!currentFile(file)) return;
+              var code = error && error.fileCode ? error.fileCode : 'interrupted';
+              cancelFile(file);
+              app.ports.fileEvent.send({ requestId: file.id, status: 'error', error: code });
+            });
+        }
+
+        function saveFile(command) {
+          var file = fileTransfers.get(command.requestId);
+          if (!file || !file.ready || file.received !== file.total) return;
+          var blob = new Blob(file.chunks, { type: 'application/octet-stream' });
+          var url = URL.createObjectURL(blob);
+          var anchor = document.createElement('a');
+          anchor.href = url;
+          anchor.download = safeFileName(command.name);
+          anchor.hidden = true;
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+          if (file.purpose === 'view') return;
+          cancelFile(file);
+          app.ports.fileEvent.send({ requestId: file.id, status: 'saved' });
+        }
+
+        app.ports.fileRequest.subscribe(function (command) {
+          if (command.action === 'start') startFile(command);
+          else if (command.action === 'save') saveFile(command);
+          else if (command.action === 'cancel') cancelFile(fileTransfers.get(command.requestId));
+          else if (command.action === 'reset') cancelFiles();
+        });
+        window.addEventListener('beforeunload', cancelFiles);
+
+        connect();
+        touch();
+      }());
+    </script>
+    <script>
+      // The dialog owns focus and page scroll while Elm owns its visibility.
+      (function () {
+        var open = false;
+        var returnFocus = null;
+        var returnSelector = null;
+        var pendingReturn = null;
+        var pendingSelector = null;
+        document.addEventListener('click', function (event) {
+          var button = event.target.closest && event.target.closest('.file-card .file-view');
+          if (!button) return;
+          var card = button.closest('.file-card');
+          pendingReturn = button;
+          pendingSelector = '[data-file-id="' + CSS.escape(card.getAttribute('data-file-id')) + '"] .file-view';
+        }, { capture: true });
+        function syncViewer() {
+          var dialog = document.getElementById('file-viewer-dialog');
+          if (dialog && !open) {
+            open = true;
+            returnFocus = pendingReturn || document.activeElement;
+            returnSelector = pendingSelector;
+            pendingReturn = null;
+            pendingSelector = null;
+            document.body.classList.add('file-viewer-open');
+            window.requestAnimationFrame(function () {
+              var close = document.getElementById('file-viewer-close');
+              if (close) close.focus();
+            });
+          } else if (!dialog && open) {
+            open = false;
+            document.body.classList.remove('file-viewer-open');
+            var replacement = returnSelector ? document.querySelector(returnSelector) : null;
+            if (returnFocus && returnFocus.isConnected) returnFocus.focus();
+            else if (replacement) replacement.focus();
+            returnFocus = null;
+            returnSelector = null;
+          }
+        }
+        document.addEventListener('keydown', function (event) {
+          var dialog = document.getElementById('file-viewer-dialog');
+          if (!dialog || event.key !== 'Tab') return;
+          var items = Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], [tabindex="0"]'))
+            .filter(function (item) { return item.getClientRects().length > 0; });
+          if (!items.length) {
+            event.preventDefault();
+            dialog.focus();
+            return;
+          }
+          var first = items[0];
+          var last = items[items.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        });
+        new MutationObserver(syncViewer).observe(document.body, { childList: true, subtree: true });
+        syncViewer();
       }());
     </script>
     <script>
@@ -98,10 +513,11 @@
     <script>
       // Header: hide while reading down, reveal on upward scroll.
       (function () {
-        var header = document.getElementById('app-header');
         var lastY = window.scrollY;
         var hidden = false;
         window.addEventListener('scroll', function () {
+          var header = document.getElementById('app-header');
+          if (!header) return;
           var y = window.scrollY;
           if (y === lastY) return;
           var delta = y - lastY;

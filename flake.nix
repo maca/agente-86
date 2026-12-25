@@ -67,6 +67,7 @@
           in {
             pi-extensions = pi.extensionsCheck checkArgs;
             pass-sandbox-gate = passSandbox.gate { inherit pkgs; };
+            pi-webchat-darwin-module = webchat.darwinModuleCheck { inherit pkgs; };
           };
       };
 

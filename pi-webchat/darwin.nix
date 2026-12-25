@@ -1,9 +1,10 @@
 # pi-webchat: a web UI for pi sessions, served on loopback (:8787) by a Node
 # daemon. By default it runs from the flake's store copy; `checkout` points it
-# (and the pi extension it installs) at a live working tree instead. The bearer
-# token (~/.config/pi-webchat/token) and the extension's unix socket
-# (~/.local/state/pi-webchat/agent.sock) stay under $HOME, where no sandbox can
-# read or write them.
+# (and the pi extension it installs) at a live working tree instead. Browsers
+# sign in with a password whose scrypt hash (`pi-webchat-hash-password`) is in
+# `passwordFile`; sessions are opaque tokens held in the daemon's memory. The
+# extension's unix socket (~/.local/state/pi-webchat/agent.sock) stays under
+# $HOME, where no sandbox can read or write it.
 { config, lib, pkgs, options, ... }:
 
 let
@@ -25,32 +26,24 @@ let
       fi
       umask 077
       state="$HOME/.local/state/pi-webchat"
-      conf="$HOME/.config/pi-webchat"
-      mkdir -p "$state" "$conf"
-      if [ ! -f "$conf/token" ]; then
-        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$conf/token"
-      fi
+      mkdir -p "$state"
       exec node "$root/pi-webchat/backend/src/daemon.ts" \
         --host 127.0.0.1 \
         --port 8787 \
         --sock "$state/agent.sock" \
         --static "$root/pi-webchat/frontend/static" \
-        --token-file "$conf/token" \
+        ${if cfg.passwordFile != null then "--password-file " + lib.escapeShellArg cfg.passwordFile else "--no-password"} \
+        --session-idle ${toString cfg.session.idleTimeout} \
+        --session-max-age ${toString cfg.session.maxAge} \
         ${lib.concatMapStrings (scope: "--pass-scope " + lib.escapeShellArg scope + " ") cfg.passScopes}${lib.optionalString (cfg.sshHost != null) ("--pass-ssh-host " + lib.escapeShellArg cfg.sshHost)}
     '';
   };
 
-  url = pkgs.writeShellApplication {
-    name = "pi-webchat-url";
-    runtimeInputs = [ pkgs.coreutils ];
+  hashPassword = pkgs.writeShellApplication {
+    name = "pi-webchat-hash-password";
+    runtimeInputs = [ (pkgs.nodejs_24 or pkgs.nodejs_22) ];
     text = ''
-      token_file="$HOME/.config/pi-webchat/token"
-      if [ ! -r "$token_file" ]; then
-        echo "pi-webchat-url: no token at $token_file; start the pi-webchat daemon first" >&2
-        exit 1
-      fi
-      token="$(tr -d '\n' < "$token_file")"
-      printf 'http://127.0.0.1:8787/?t=%s\n' "$token"
+      exec node ${./backend/src}/hash-password.ts "$@"
     '';
   };
 in
@@ -61,6 +54,26 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = "Directories whose pass-sandbox approval prompts the browser may answer.";
+    };
+    passwordFile = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "/.*");
+      default = null;
+      description = ''
+        Runtime path (a string, never a Nix path: that would copy it into the
+        store) of a file holding the login password's hash line, from
+        `pi-webchat-hash-password`. Readable by `user`. Null serves the UI
+        without a login, which approvals refuse.
+      '';
+    };
+    session.idleTimeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 15 * 60;
+      description = "Seconds without user activity after which a browser session ends; the event stream alone does not count.";
+    };
+    session.maxAge = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 48 * 60 * 60;
+      description = "Seconds after sign-in at which a browser session ends however active it is.";
     };
     sshHost = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -85,11 +98,21 @@ in
   };
 
   config = lib.mkIf cfg.enable ({
-    assertions = [ {
-      assertion = (cfg.passScopes == [ ]) == (cfg.sshHost == null);
-      message = "pi-webchat approvals need both passScopes and sshHost, or neither";
-    } ];
-    environment.systemPackages = [ url ];
+    assertions = [
+      {
+        assertion = (cfg.passScopes == [ ]) == (cfg.sshHost == null);
+        message = "pi-webchat approvals need both passScopes and sshHost, or neither";
+      }
+      {
+        assertion = cfg.passScopes == [ ] || cfg.passwordFile != null;
+        message = "pi-webchat approvals need local.piWebchat.passwordFile";
+      }
+      {
+        assertion = cfg.session.idleTimeout <= cfg.session.maxAge;
+        message = "local.piWebchat.session.idleTimeout must not exceed session.maxAge";
+      }
+    ];
+    environment.systemPackages = [ hashPassword ];
 
     launchd.user.agents.pi-webchat.serviceConfig = {
       ProgramArguments = [ "${daemon}/bin/pi-webchat-daemon" ];

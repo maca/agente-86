@@ -1,7 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ExtensionCore, messagesFromBranch, sessionMeta, type PiContextLike, type PiLike } from "../src/extension-core.ts";
-import type { ExtensionFrame, TaskRecord } from "../src/protocol.ts";
+import { ExtensionCore, encodeCoreFrame, messagesFromBranch, sessionMeta, type PiContextLike, type PiLike } from "../src/extension-core.ts";
+import {
+  MAX_FIELD_CHARS,
+  MAX_FRAME_BYTES,
+  MAX_MESSAGES_PER_SESSION,
+  type ExtensionFrame,
+  type TaskRecord,
+  type WireMessage,
+} from "../src/protocol.ts";
 import type { TaskSource } from "../src/tasks.ts";
 
 function fixture(overrides: Partial<PiContextLike> = {}): PiContextLike {
@@ -38,6 +45,67 @@ test("branch snapshots include messages and compaction summaries", () => {
   assert.equal(meta.model, "provider-a/model-a");
   assert.deepEqual(meta.models, ["provider-b/model-b"]);
   assert.deepEqual(meta.thinkingLevels, ["off", "high"]);
+});
+
+test("branch snapshots build only the messages the daemon retains", () => {
+  const entries = Array.from({ length: MAX_MESSAGES_PER_SESSION + 5 }, (_, index) => ({
+    type: "message",
+    get message(): WireMessage {
+      if (index < 5) throw new Error("an expired message was read");
+      return { role: "user", content: String(index) };
+    },
+  }));
+  const messages = messagesFromBranch(entries);
+  assert.equal(messages.length, MAX_MESSAGES_PER_SESSION);
+  assert.equal(messages[0].content, "5");
+  assert.equal(messages.at(-1)?.content, String(MAX_MESSAGES_PER_SESSION + 4));
+});
+
+test("history and live messages are field-limited, chunked, and replaced before exceeding a frame", async () => {
+  const oversized: WireMessage = {
+    role: "toolResult",
+    toolCallId: "call-large",
+    toolName: "bash",
+    content: Array.from({ length: 90 }, () => ({ type: "text", text: "x".repeat(MAX_FIELD_CHARS) })),
+  };
+  const image = { type: "image", mimeType: "image/png", data: `AAAA${"A".repeat(MAX_FIELD_CHARS)}` };
+  const branch = [
+    { type: "message", message: { role: "user", content: "y".repeat(MAX_FIELD_CHARS + 100) } },
+    { type: "message", message: { role: "user", content: [image] } },
+    ...Array.from({ length: 24 }, (_, index) => ({
+      type: "message",
+      message: { role: "user", content: `${index}:${"z".repeat(MAX_FIELD_CHARS)}` },
+    })),
+    { type: "message", message: oversized },
+  ];
+  const frames: ExtensionFrame[] = [];
+  const core = new ExtensionCore({}, fixture({ sessionManager: { getSessionId: () => "session-1", getBranch: () => branch } }), (frame) => {
+    frames.push(frame);
+  });
+  core.start();
+  await core.whenIdle();
+  const chunks = frames.filter((frame) => frame.op === "snapshotChunk");
+  assert.ok(chunks.length > 1);
+  assert.ok(frames.some((frame) => frame.op === "snapshotStart"));
+  assert.ok(frames.some((frame) => frame.op === "snapshotEnd"));
+  for (const frame of frames) assert.ok(Buffer.byteLength(encodeCoreFrame(frame)) <= MAX_FRAME_BYTES);
+  const messages = chunks.flatMap((frame) => frame.messages);
+  assert.equal(messages[0].content?.length, MAX_FIELD_CHARS);
+  assert.equal((messages[1].content as Record<string, unknown>[])[0].type, "text");
+  assert.match(String((messages[1].content as Record<string, unknown>[])[0].text), /Image omitted/);
+  assert.equal(messages.at(-1)?.role, "toolResult");
+  assert.equal(messages.at(-1)?.toolCallId, "call-large");
+  assert.equal(messages.at(-1)?.toolName, "bash");
+  assert.match(JSON.stringify(messages.at(-1)?.content), /Message omitted/);
+
+  core.handleEvent("message_end", { message: oversized });
+  await core.whenIdle();
+  const live = frames.at(-1);
+  assert.equal(live?.op, "event");
+  assert.equal(live.t, "message");
+  assert.equal(live.message.toolCallId, "call-large");
+  assert.match(JSON.stringify(live.message.content), /Message omitted/);
+  assert.ok(Buffer.byteLength(encodeCoreFrame(live)) <= MAX_FRAME_BYTES);
 });
 
 test("streaming updates use deltas for stable blocks and full partials for structure", async () => {
@@ -214,6 +282,6 @@ test("bounded queue drops overflow and resynchronizes with a snapshot", async ()
   assert.ok(core.queue.dropped > 0);
   release();
   await core.whenIdle();
-  assert.ok(frames.filter((frame) => frame.op === "snapshot").length >= 1);
+  assert.ok(frames.filter((frame) => frame.op === "snapshotStart").length >= 1);
   assert.ok(frames.some((frame) => frame.op === "hello"));
 });

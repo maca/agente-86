@@ -2,19 +2,22 @@ port module Main exposing
     ( main
     , serverEvent
     , streamOpen
+    , authRequired
+    , fileEvent
     )
 
 {-| Elm entry point and server-event port.
 
 # Application
 
-@docs main, serverEvent, streamOpen
+@docs main, serverEvent, streamOpen, authRequired
 
 -}
 
 import Browser
 import Json.Decode as Decode
 import PiWebchat.App as App
+import PiWebchat.Files as Files
 
 
 {-| Create the browser element. -}
@@ -30,6 +33,8 @@ main =
                     [ App.subscriptions model
                     , serverEvent App.ServerEvent
                     , streamOpen (\_ -> App.StreamOpened)
+                    , authRequired (\_ -> App.AuthRequired)
+                    , fileEvent (App.FilesMsg << Files.PortEvent)
                     ]
         }
 
@@ -42,3 +47,13 @@ port serverEvent : (Decode.Value -> msg) -> Sub msg
 {-| Notify the application that the SSE stream opened or reconnected.
 -}
 port streamOpen : (String -> msg) -> Sub msg
+
+
+{-| The daemon refused the stream: no token, or it expired.
+-}
+port authRequired : (String -> msg) -> Sub msg
+
+
+{-| Receive progress, completed previews, and failures from the file shell.
+-}
+port fileEvent : (Decode.Value -> msg) -> Sub msg

@@ -20,15 +20,18 @@ frontend/src/PiWebchat/App.elm     page state, sessions, commands
 frontend/src/PiWebchat/Protocol.elm  wire types, decoders, command encoders
 frontend/src/PiWebchat/Session.elm   opaque session state reducer
 frontend/src/PiWebchat/Approvals.elm pass-sandbox prompts (Allow/Deny, cold SSH)
+frontend/src/PiWebchat/Auth.elm      password sign-in, bearer headers, sign-out
 frontend/src/PiWebchat/Transcript.elm, Tool.elm, Composer.elm
 frontend/src/PiWebchat/Markdown.elm, Highlight.elm, Diff.elm, Ansi.elm
 frontend/src/PiWebchat/Internal/   implementation modules behind the public ones
 frontend/static/                   index.html shell, styles.css, built main.js
 backend/src/daemon.ts              host daemon: HTTP + SSE + unix-socket ingest
+backend/src/auth.ts                password hash, in-memory sessions, login backoff
+backend/src/hash-password.ts       pi-webchat-hash-password: prints a hash line
 backend/src/extension.ts           pi extension attached to a running session
 backend/src/extension-core.ts      event mapping, bounded queue, command dispatch
 backend/src/protocol.ts            shared wire types and validation
-tests/                             elm-test suites
+tests/                             elm-test suites; darwin-module.nix checks the launch script
 docs/                              PROTOCOL.md, STYLE.md, VM.md
 ```
 
@@ -51,15 +54,18 @@ commands; see `docs/VM.md`.
 
 On coatlicue the daemon runs as a launchd user agent (nix-darwin
 `local.piWebchat.enable`; the module is `pi-webchat/darwin.nix` and `checkout`
-names the repo root). `pi-webchat-url` prints the login URL; the token lives in
-`~/.config/pi-webchat/token` and is never readable from sandboxes. The darwin
-module installs the pi extension into pi's extensions directory and it
+names the repo root). The page asks for a password; `passwordFile` holds its
+hash line, made by `pi-webchat-hash-password` (on the PATH with the module), and
+must stay unreadable from sandboxes. A login lasts until 15 idle minutes or 48
+hours pass (`session.idleTimeout`, `session.maxAge`, in seconds), and only in
+that tab. The darwin module installs the pi extension into pi's extensions directory and it
 connects to `~/.local/state/pi-webchat/agent.sock`.
 
 Manual run:
 
 ```sh
-node backend/src/daemon.ts --token-file ~/.config/pi-webchat/token --static frontend/static
+node backend/src/hash-password.ts > /tmp/pi-webchat-password
+node backend/src/daemon.ts --password-file /tmp/pi-webchat-password --static frontend/static
 ```
 
 Approving pass-sandbox prompts from the browser is off unless both are given:
@@ -75,7 +81,7 @@ The daemon subscribes to each scope on the gate's management socket. A
 warm-cache prompt is answered with Allow/Deny; a cold cache shows
 `ssh -t HOST 'cd DIR && pass-sandbox unlock ENTRY -t 900'` for the user to run,
 then retry. The browser never sees a secret or a passphrase field, and the
-daemon refuses to enable approvals without a token.
+daemon refuses to enable approvals without a password file.
 
 Prompts appear as cards in the transcript of the session whose pi process ran
 the command (matched on the kernel's process ancestry the gate reports; see

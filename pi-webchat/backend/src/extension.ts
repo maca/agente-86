@@ -17,6 +17,7 @@ import {
   queueSourceFromSession,
 } from "./queue.ts";
 import { createTaskSource } from "./tasks.ts";
+import { registerFileSharing, type FilePiLike } from "./files.ts";
 
 export interface PiWebchatExtensionOptions {
   /** pi's AgentSession class, supplied by the extension wrapper loaded through pi's module aliases. */
@@ -74,6 +75,34 @@ function socketPath(): string {
 
 const INITIAL_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 10000;
+const CONNECTION_STABLE_MS = 5000;
+const SHUTDOWN_FLUSH_MS = 250;
+const SOCKET_CLOSE_MS = 250;
+
+function releaseSocket(socket: Socket, graceful: boolean): void {
+  socket.removeAllListeners();
+  socket.on("error", () => {});
+  if (!graceful || socket.destroyed) {
+    socket.destroy();
+    return;
+  }
+  socket.end();
+  const forceClose = setTimeout(() => socket.destroy(), SOCKET_CLOSE_MS);
+  forceClose.unref();
+  socket.once("close", () => clearTimeout(forceClose));
+}
+
+async function flushWithin(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatExtensionOptions = {}): void {
   if (options.AgentSession) installAgentSessionCapture(options.AgentSession);
@@ -81,6 +110,7 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
   let socket: Socket | undefined;
   let generation = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let stableTimer: ReturnType<typeof setTimeout> | undefined;
   let sessionAlive = false;
   let notifiedFailure = false;
   let backoffMs = INITIAL_BACKOFF_MS;
@@ -89,6 +119,10 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
   let unsubscribeAgents: (() => void)[] = [];
   const on = pi.on.bind(pi) as (name: string, handler: PiEventHandler) => void;
   const agentRegistry = getGlobalAgentRegistry();
+  const files = registerFileSharing(pi as unknown as FilePiLike, () => lastCtx as unknown as PiContextLike | undefined, (frame) => {
+    const current = socket;
+    return current ? writeFrame(current, frame) : Promise.reject(new Error("pi-webchat socket is closed"));
+  });
 
   function clearAgentListeners(): void {
     for (const unsubscribe of unsubscribeAgents.splice(0)) unsubscribe();
@@ -120,6 +154,13 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
     }
   }
 
+  function clearStableTimer(): void {
+    if (stableTimer) {
+      clearTimeout(stableTimer);
+      stableTimer = undefined;
+    }
+  }
+
   function scheduleReconnect(): void {
     if (!sessionAlive || reconnectTimer) return;
     reconnectTimer = setTimeout(() => {
@@ -134,13 +175,14 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
     const ctx = lastCtx;
     const current = ++generation;
     clearReconnectTimer();
+    clearStableTimer();
+    void files.close();
     if (core) {
       core.stop();
       core = undefined;
     }
     if (socket) {
-      socket.removeAllListeners();
-      socket.destroy();
+      releaseSocket(socket, false);
       socket = undefined;
     }
     const client = createConnection(socketPath());
@@ -155,7 +197,9 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
         buffer = buffer.slice(newline + 1);
         try {
           const frame = decodeFrameLine(line);
-          if (frame.op === "command" && core) {
+          if (frame.op === "fileOpen" || frame.op === "fileNext" || frame.op === "fileClose") {
+            files.handleFrame(frame);
+          } else if (frame.op === "command" && core) {
             const { op: _op, ...command } = frame;
             void core.dispatch(command as Command);
           } else if (frame.op === "approval" && core && frame.sessionId === core.meta.id) {
@@ -169,11 +213,13 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
     });
     client.on("error", (error) => {
       if (current !== generation) return;
+      clearStableTimer();
       if (!closedConnection(error) && !notifiedFailure) {
         notifiedFailure = true;
         ctx.ui?.notify(`pi-webchat: ${errorText(error)}`, "error");
       }
       if (socket === client) socket = undefined;
+      void files.close();
       if (core) {
         core.stop();
         core = undefined;
@@ -183,7 +229,9 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
     });
     client.on("close", () => {
       if (current !== generation) return;
+      clearStableTimer();
       socket = undefined;
+      void files.close();
       if (core) {
         core.stop();
         core = undefined;
@@ -195,12 +243,9 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
       client.once("error", () => resolve(false));
     });
     if (!connected || current !== generation || !sessionAlive) {
-      client.destroy();
+      releaseSocket(client, false);
       return;
     }
-    // Connected successfully: reset backoff, clear failure notification.
-    backoffMs = INITIAL_BACKOFF_MS;
-    notifiedFailure = false;
     const piLike = pi as unknown as PiLike;
     const contextLike = ctx as unknown as PiContextLike;
     const manager = ctx.sessionManager;
@@ -218,6 +263,13 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
       queueSource,
     });
     core.start();
+    stableTimer = setTimeout(() => {
+      stableTimer = undefined;
+      if (current !== generation || socket !== client) return;
+      backoffMs = INITIAL_BACKOFF_MS;
+      notifiedFailure = false;
+    }, CONNECTION_STABLE_MS);
+    stableTimer.unref();
   }
 
   on("session_start", async (_event, ctx) => {
@@ -274,16 +326,17 @@ export default function piWebchatExtension(pi: ExtensionAPI, options: PiWebchatE
     sessionAlive = false;
     clearAgentListeners();
     clearReconnectTimer();
+    clearStableTimer();
     generation += 1;
     const sessionId = ctx.sessionManager?.getSessionId?.();
     if (sessionId) forgetAgentSession(sessionId);
     const currentCore = core;
     currentCore?.handleEvent("session_shutdown", event, ctx as unknown as PiContextLike);
     currentCore?.stop();
-    if (currentCore) await currentCore.whenIdle();
+    if (currentCore) await flushWithin(currentCore.whenIdle(), SHUTDOWN_FLUSH_MS).catch(() => {});
+    await files.close();
     if (socket) {
-      socket.removeAllListeners();
-      socket.end();
+      releaseSocket(socket, true);
       socket = undefined;
     }
     core = undefined;

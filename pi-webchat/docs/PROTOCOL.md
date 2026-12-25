@@ -6,12 +6,31 @@ Browser ↔ daemon over same-origin HTTP.
 - `GET /api/stream` is an SSE stream of server events. Every line is
   `data: <json>\n\n`. Unknown event types must be ignored by clients.
 - `GET /api/snapshot?session=<id>` returns a Snapshot.
+- `GET /api/file?session=<sessionId>&id=<toolCallId>` streams a file offered
+  by `share_file`; the browser never supplies a path.
 - `POST /api/command` with a Command JSON returns `{"ok":true}` or
   `{"ok":false,"error":"..."}` (HTTP 400/500 allowed).
-- Auth: daemon has an optional token (`--token`, `--token-file <path>`,
-  `PI_WEBCHAT_TOKEN`, or config).
-  `GET /?t=<token>` sets an HttpOnly SameSite=Strict cookie and redirects to
-  `/`. Requests without valid cookie/bearer get 401 (`--no-token` disables).
+- Auth: the daemon holds one password as a scrypt hash line
+  (`scrypt$N$r$p$<salt b64>$<hash b64>`, from `pi-webchat-hash-password`) in
+  `--password-file PATH`; `--no-password` serves everyone instead (pass
+  approvals refuse to start that way). The shell and its assets are public.
+  - `POST /api/login` with `{"password":"..."}` (JSON, same origin) returns
+    `{"token","expiresAt"}`; 401 on a wrong password, 429 with `Retry-After`
+    while locked out (each consecutive failure doubles a daemon-wide lock from
+    1 s, capped at 60 s, forgotten after 15 quiet minutes).
+  - Every other `/api/*` request, the stream included, needs
+    `Authorization: Bearer <token>` and gets 401 with `WWW-Authenticate: Bearer`
+    otherwise. No cookie is ever set.
+  - Sessions are opaque random tokens in the daemon's memory (a restart signs
+    everyone out). One ends after `--session-idle` seconds without use
+    (default 900) or `--session-max-age` seconds after login (default 172800),
+    whichever comes first; the daemon then closes its stream.
+  - Use renews it: every request except the stream and its keepalives.
+    `POST /api/session/touch` renews it on its own and returns `{"ok","expiresAt"}`;
+    the page sends one on user input at most once a minute.
+  - `POST /api/logout` ends the session and closes its stream.
+  - The page keeps the token in `sessionStorage` and reads the stream with
+    `fetch`, since `EventSource` cannot send the header.
 
 ### Types (JSON)
 
@@ -101,6 +120,116 @@ immediately; removing or disconnecting a root cascades to its descendants.
 steer/follow-up messages for that session. pi's TUI-only `restoreQueuedMessagesToEditor`
 (edit-all) is not exposed to extensions, so the browser does not offer an edit-all editor.
 
+
+### Extension history transport
+
+The extension announces `{"op":"hello","session":SessionMeta,"snapshotProtocol":1}`
+and then sends one history as:
+
+```json
+{"op":"snapshotStart","sessionId":"...","snapshotId":"17"}
+{"op":"snapshotChunk","sessionId":"...","snapshotId":"17","messages":[WireMessage]}
+{"op":"snapshotEnd","sessionId":"...","snapshotId":"17"}
+```
+
+The snapshot id is scoped to its socket and changes for every resync. Chunks
+are at most 1 MiB unless one message needs a larger frame; no frame may exceed
+8 MiB. The extension yields between chunks. It sends only the newest 2000
+messages and applies the daemon's 100000-character string-field limit before
+serializing them. Oversized base64 image data becomes a readable text block
+rather than invalid, truncated base64. A message that still cannot fit becomes
+a readable placeholder with the same role and, for a tool result, the same
+`toolCallId` and `toolName`; live `message` and `partial` events follow the same
+rule.
+
+A marked hello is not published as a session until its history commits. The
+daemon buffers at most 256 MiB of history and intervening state frames per
+socket, publishes the assembled history once, then applies intervening events
+in arrival order. Chunks never appear as complete snapshots to browsers. A
+close, replacement start, or mismatched/stale piece discards staging; exceeding
+the staging bound closes that socket. A `removed` event takes effect
+immediately instead of being stranded behind an unfinished history.
+
+The daemon still accepts the legacy unmarked hello and single
+`{"op":"snapshot","sessionId":"...","messages":[WireMessage]}` frame. An
+unmarked hello is published immediately for older extensions that send no
+history. Older daemons ignore the new operations without closing the socket:
+a new extension therefore stays connected and live events continue, but full
+history requires the new daemon. It does not fall back to a potentially
+oversized legacy frame. Reconnect backoff doubles from 500 ms to 10 s and resets
+only after a connection remains useful for five seconds.
+
+### On-demand files
+
+The pi extension registers `share_file(path, title?)`. Relative paths resolve
+against the session cwd. A successful call records only
+`details.file = {path,name,title?,mimeType,size,sha256}` and a one-line text
+result: the path is absolute, size is at most 50 MiB, and the SHA-256 is
+computed by streaming. The model is told that the file must stay in place
+because it is read when opened. Directories, devices, FIFOs, missing files and
+larger files are errors; nonblocking open prevents a FIFO from hanging the
+call.
+
+A browser downloads that result with
+`GET /api/file?session=<sessionId>&id=<toolCallId>`. The extension looks up a
+successful, non-error `toolResult` with that exact id and `toolName:
+"share_file"` on `sessionManager.getBranch()`. This branch entry is the only
+authorization and the only persistent registry, so downloads work after pi
+restarts and resumes a session. Entries from another tool, another branch, or
+an errored result do not authorize a read.
+
+The daemon allocates a random `requestId` and talks to the owning extension
+over the existing newline-JSON unix socket:
+
+```json
+{"op":"fileOpen","sessionId":"...","requestId":"...","fileId":"toolCallId"}
+{"op":"fileNext","sessionId":"...","requestId":"..."}
+{"op":"fileClose","sessionId":"...","requestId":"..."}
+```
+
+The extension reopens the recorded path, requires a regular file no larger
+than 50 MiB, and recomputes its digest before replying. It then serves from
+that same open handle, always closing it on completion, error, cancellation,
+socket close or session shutdown:
+
+```json
+{"op":"fileMeta","sessionId":"...","requestId":"...","name":"report.pdf","mimeType":"application/pdf","size":123,"changed":false}
+{"op":"fileChunk","sessionId":"...","requestId":"...","data":"base64"}
+{"op":"fileEnd","sessionId":"...","requestId":"..."}
+{"op":"fileError","sessionId":"...","requestId":"...","code":"not_found|gone|too_large|not_a_file|failed","message":"..."}
+```
+
+`changed` says whether the current digest differs from the shared result; the
+current bytes are still served. The bytes sent are hashed too: a file rewritten
+during the transfer ends in `fileError`, never in a complete download. A file deleted after sharing is `gone`, while
+an unknown or unauthorized tool result is `not_found`. A chunk contains at
+most 256 KiB of raw bytes. Transfer is pull-based: exactly one chunk per
+`fileNext`, and the daemon sends the next pull only after the HTTP response
+drains, for at most 60 seconds (`fileStallMs`) so a stalled browser cannot keep
+a transfer slot. It waits at most 15 seconds for metadata and for each requested chunk
+(the timeout is injectable in `DaemonOptions`). An older extension that ignores
+these frames therefore produces 504 rather than hanging the request.
+
+The daemon accepts file replies only on the socket and for the session and
+`requestId` that opened them. It never opens, stats or resolves an extension-
+or browser-supplied path, writes no downloaded file or cache, and buffers at
+most the current chunk. It enforces both the 50 MiB cap and `fileMeta.size`;
+an oversized, malformed, overlong or short transfer destroys the HTTP response
+so truncation cannot look successful. Extension names, MIME types and error
+strings are length-checked and otherwise untrusted. The extension's MIME type
+is deliberately not used as the download content type.
+
+A successful response has `Content-Type: application/octet-stream`,
+`Content-Length`, `Content-Disposition: attachment` with a safe ASCII
+`filename` and RFC 5987 `filename*`, `X-Content-Type-Options: nosniff`,
+`Content-Security-Policy: sandbox; default-src 'none'`, `Cache-Control:
+no-store`, and `X-File-Changed: true|false`. Errors use the usual JSON shape.
+Statuses are 400 (missing parameters), 404 (unknown session or `not_found`),
+410 (`gone`), 413 (`too_large`), 415 (`not_a_file`), 502 (`failed` or an
+invalid reply), 503 (extension disconnected), 504 (timeout), and 429 (more
+than eight concurrent transfers). Browser disconnect sends `fileClose`;
+extension disconnect, daemon shutdown, logout, and idle or maximum-age login
+expiry also abort the transfer.
 
 ### pass-sandbox approvals
 

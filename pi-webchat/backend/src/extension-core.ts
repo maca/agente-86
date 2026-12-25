@@ -5,7 +5,11 @@ import {
   decodeApprovalRecord,
   decodeCommand,
   encodeExtensionFrame,
+  MAX_FRAME_BYTES,
+  MAX_MESSAGES_PER_SESSION,
+  MAX_SNAPSHOT_FRAME_BYTES,
   readOnlyCapabilities,
+  truncateFields,
   type AgentRecord,
   type ApprovalRecord,
   type Command,
@@ -112,7 +116,8 @@ function approvalMessage(record: ApprovalRecord, at: number | undefined): WireMe
 
 export function messagesFromBranch(entries: readonly PiEntryLike[] | undefined): WireMessage[] {
   const messages: WireMessage[] = [];
-  for (const entry of entries ?? []) {
+  for (let index = (entries?.length ?? 0) - 1; index >= 0 && messages.length < MAX_MESSAGES_PER_SESSION; index -= 1) {
+    const entry = entries![index];
     const record = approvalRecordOf(entry);
     if (record) {
       messages.push(approvalMessage(record, timestamp(entry.timestamp)));
@@ -133,7 +138,7 @@ export function messagesFromBranch(entries: readonly PiEntryLike[] | undefined):
       });
     }
   }
-  return messages;
+  return messages.reverse();
 }
 
 function scopedModels(ctx: PiContextLike): PiModelLike[] {
@@ -240,6 +245,44 @@ function partialText(value: unknown): string | undefined {
   }
 }
 
+interface PreparedMessage {
+  message: WireMessage;
+  encodedBytes: number;
+}
+
+function messagePlaceholder(message: WireMessage, text: string): WireMessage {
+  const placeholder: WireMessage = { role: message.role, content: [{ type: "text", text }] };
+  if (message.role === "toolResult") {
+    if (typeof message.toolCallId === "string") placeholder.toolCallId = message.toolCallId;
+    if (typeof message.toolName === "string") placeholder.toolName = message.toolName;
+  }
+  if (typeof message.timestamp === "number" || typeof message.timestamp === "string") {
+    placeholder.timestamp = message.timestamp;
+  }
+  return placeholder;
+}
+
+function prepareMessage(message: WireMessage, maxBytes: number): PreparedMessage {
+  let prepared = truncateFields(message) as WireMessage;
+  let encoded: string;
+  try {
+    encoded = JSON.stringify(prepared);
+  } catch {
+    prepared = messagePlaceholder(message, "[Message omitted: content could not be serialized.]");
+    encoded = JSON.stringify(prepared);
+  }
+  let encodedBytes = Buffer.byteLength(encoded);
+  if (encodedBytes > maxBytes) {
+    prepared = messagePlaceholder(message, `[Message omitted: ${encodedBytes} bytes exceeds the ${MAX_FRAME_BYTES}-byte frame limit.]`);
+    encodedBytes = Buffer.byteLength(JSON.stringify(prepared));
+  }
+  return { message: prepared, encodedBytes };
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 export class BoundedFrameQueue {
   readonly maxQueue: number;
   dropped = 0;
@@ -334,6 +377,8 @@ export class ExtensionCore {
   private pending: QueueState = { steering: [], followUp: [] };
   private failedSends: QueueItem[] = [];
   private nextFailedId = 1;
+  private historyGeneration = 0;
+  private historyPromise: Promise<void> = Promise.resolve();
 
   readonly pi: PiLike;
   readonly ctx: PiContextLike;
@@ -398,10 +443,39 @@ export class ExtensionCore {
     this.meta = this.buildMeta();
   }
 
+  private eventFrame(event: ServerEvent): ExtensionFrame | undefined {
+    if (event.t === "sessions") return undefined;
+    const truncated = truncateFields(event) as ServerEvent;
+    const { sessionId: _sessionId, ...fields } = truncated;
+    let frame = { op: "event", sessionId: truncated.sessionId, ...fields } as ExtensionFrame;
+    let encodedBytes = Buffer.byteLength(encodeExtensionFrame(frame));
+    if (encodedBytes > MAX_FRAME_BYTES && frame.t === "delta" && this.partial) {
+      frame = { op: "event", sessionId: frame.sessionId, t: "partial", message: truncateFields(this.partial) } as ExtensionFrame;
+      encodedBytes = Buffer.byteLength(encodeExtensionFrame(frame));
+    }
+    if (encodedBytes > MAX_FRAME_BYTES) {
+      const message = (frame as Record<string, unknown>).message;
+      if (message !== null && typeof message === "object" && !Array.isArray(message)) {
+        frame = {
+          ...frame,
+          message: messagePlaceholder(message as WireMessage, `[Message omitted: ${encodedBytes} bytes exceeds the ${MAX_FRAME_BYTES}-byte frame limit.]`),
+        } as ExtensionFrame;
+      } else {
+        frame = {
+          op: "event",
+          sessionId: frame.sessionId,
+          t: "notice",
+          level: "warning",
+          text: `[Event omitted: ${encodedBytes} bytes exceeds the ${MAX_FRAME_BYTES}-byte frame limit.]`,
+        } as ExtensionFrame;
+      }
+    }
+    return frame;
+  }
+
   private sendEvent(event: ServerEvent): void {
-    if (event.t === "sessions") return;
-    const { sessionId: _sessionId, ...fields } = event;
-    this.queue.enqueue({ op: "event", sessionId: event.sessionId, ...fields } as ExtensionFrame);
+    const frame = this.eventFrame(event);
+    if (frame) this.queue.enqueue(frame);
   }
 
   private sendMeta(): void {
@@ -415,19 +489,57 @@ export class ExtensionCore {
 
   private helloFrame(): ExtensionFrame {
     this.meta = this.buildMeta();
-    return { op: "hello", session: this.meta };
+    return { op: "hello", session: this.meta, snapshotProtocol: 1 };
   }
 
-  private snapshotFrame(): ExtensionFrame {
-    return {
-      op: "snapshot",
+  private snapshotStartFrame(): ExtensionFrame {
+    const generation = ++this.historyGeneration;
+    const snapshotId = String(generation);
+    const messages = messagesFromBranch(this.ctx.sessionManager?.getBranch?.());
+    this.historyPromise = this.sendHistory(snapshotId, messages, generation);
+    return { op: "snapshotStart", sessionId: this.sessionId, snapshotId };
+  }
+
+  private async sendHistory(snapshotId: string, messages: WireMessage[], generation: number): Promise<void> {
+    await yieldToEventLoop();
+    const envelopeBytes = Buffer.byteLength(encodeExtensionFrame({
+      op: "snapshotChunk",
       sessionId: this.sessionId,
-      messages: messagesFromBranch(this.ctx.sessionManager?.getBranch?.()),
+      snapshotId,
+      messages: [],
+    }));
+    let chunk: WireMessage[] = [];
+    let chunkBytes = envelopeBytes;
+    const flush = () => {
+      if (chunk.length === 0) return;
+      this.queue.enqueue({ op: "snapshotChunk", sessionId: this.sessionId, snapshotId, messages: chunk });
+      chunk = [];
+      chunkBytes = envelopeBytes;
     };
+    for (const message of messages) {
+      if (generation !== this.historyGeneration || this.stopped) return;
+      const prepared = prepareMessage(message, MAX_FRAME_BYTES - envelopeBytes);
+      const separatorBytes = chunk.length > 0 ? 1 : 0;
+      if (chunk.length > 0 && chunkBytes + separatorBytes + prepared.encodedBytes > MAX_SNAPSHOT_FRAME_BYTES) {
+        flush();
+        await yieldToEventLoop();
+        if (generation !== this.historyGeneration || this.stopped) return;
+      }
+      chunkBytes += (chunk.length > 0 ? 1 : 0) + prepared.encodedBytes;
+      chunk.push(prepared.message);
+      if (chunkBytes >= MAX_SNAPSHOT_FRAME_BYTES) {
+        flush();
+        await yieldToEventLoop();
+      }
+    }
+    if (generation !== this.historyGeneration || this.stopped) return;
+    flush();
+    if (generation !== this.historyGeneration || this.stopped) return;
+    this.queue.enqueue({ op: "snapshotEnd", sessionId: this.sessionId, snapshotId });
   }
 
   private resyncFrames(): ExtensionFrame[] {
-    const frames: ExtensionFrame[] = [this.helloFrame(), this.snapshotFrame()];
+    const frames: ExtensionFrame[] = [this.helloFrame(), this.snapshotStartFrame()];
     if (this.tasksLoaded) {
       frames.push({ op: "tasks", sessionId: this.sessionId, tasks: this.tasks });
     }
@@ -435,9 +547,9 @@ export class ExtensionCore {
       frames.push({ op: "agents", sessionId: this.sessionId, agents: this.agents });
     }
     frames.push({ op: "queue", sessionId: this.sessionId, queue: this.queueSnapshot() });
-    if (this.partial) frames.push({ op: "event", sessionId: this.sessionId, t: "partial", message: this.partial } as ExtensionFrame);
+    if (this.partial) frames.push(this.eventFrame({ t: "partial", sessionId: this.sessionId, message: this.partial })!);
     for (const tool of this.tools.values()) {
-      frames.push({ op: "event", sessionId: this.sessionId, t: "tool", tool } as ExtensionFrame);
+      frames.push(this.eventFrame({ t: "tool", sessionId: this.sessionId, tool })!);
     }
     return frames;
   }
@@ -503,7 +615,7 @@ export class ExtensionCore {
       this.stopQueueWatch = this.queueSource.subscribe((state) => this.handleQueueUpdate(state));
     }
     this.queue.enqueue(this.helloFrame());
-    this.queue.enqueue(this.snapshotFrame());
+    this.queue.enqueue(this.snapshotStartFrame());
     this.queue.enqueue({ op: "queue", sessionId: this.sessionId, queue: this.queueSnapshot() });
     if (this.agents.length > 0) {
       this.queue.enqueue({ op: "agents", sessionId: this.sessionId, agents: this.agents });
@@ -516,6 +628,7 @@ export class ExtensionCore {
 
   stop(): void {
     this.stopped = true;
+    this.historyGeneration += 1;
     this.stopTaskWatch?.();
     this.stopTaskWatch = undefined;
     this.stopQueueWatch?.();
@@ -523,7 +636,12 @@ export class ExtensionCore {
   }
 
   async whenIdle(): Promise<void> {
-    await this.queue.whenIdle();
+    while (true) {
+      const generation = this.historyGeneration;
+      await this.historyPromise;
+      await this.queue.whenIdle();
+      if (generation === this.historyGeneration) return;
+    }
   }
 
   handleAgentEvent(kind: AgentLifecycleKind, value: unknown): void {

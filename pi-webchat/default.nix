@@ -2,4 +2,5 @@
 # built from the checkout/aspect directory itself.
 {
   darwinModule = ./darwin.nix;
+  darwinModuleCheck = import ./tests/darwin-module.nix;
 }

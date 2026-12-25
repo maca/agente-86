@@ -1,6 +1,6 @@
 module PiWebchat.Approvals exposing
     ( Model, Prompt, Kind(..), Decision(..), Target, Link(..), Msg(..)
-    , init, prompts, decodeEvent, setPrompts, update, subscriptions
+    , init, clear, prompts, decodeEvent, setPrompts, update, subscriptions
     , Feed, feed, unlinked, pendingIn, pendingSessions, firstPendingIn, card
     , encodeDecision
     )
@@ -17,7 +17,7 @@ history record is shown as a compact line and offers nothing to act on.
 
 # State
 
-@docs Model, Prompt, Kind, Decision, Target, Link, Msg, init, prompts, decodeEvent, setPrompts, update, subscriptions
+@docs Model, Prompt, Kind, Decision, Target, Link, Msg, init, clear, prompts, decodeEvent, setPrompts, update, subscriptions
 
 
 # View
@@ -126,6 +126,13 @@ type Msg
 init : Model
 init =
     { prompts = [], deciding = [], errors = [], answered = [], now = Nothing, zone = Time.utc }
+
+
+{-| No prompts, keeping the clock and time zone.
+-}
+clear : Model -> Model
+clear model =
+    { init | now = model.now, zone = model.zone }
 
 
 {-| A one-second clock, only while a prompt is pending.
@@ -274,10 +281,10 @@ setPrompts list model =
     }
 
 
-{-| Reduce an approval message; a decision becomes one POST.
+{-| Reduce an approval message; a decision becomes one POST with these headers.
 -}
-update : Msg -> Model -> ( Model, Cmd Msg )
-update msg model =
+update : List Http.Header -> Msg -> Model -> ( Model, Cmd Msg )
+update headers msg model =
     case msg of
         Decide prompt decision ->
             if List.member prompt.id model.deciding || not (allowed prompt decision) then
@@ -288,7 +295,7 @@ update msg model =
                     | deciding = prompt.id :: model.deciding
                     , errors = List.filter (\( promptId, _ ) -> promptId /= prompt.id) model.errors
                   }
-                , decisionRequest prompt decision
+                , decisionRequest headers prompt decision
                 )
 
         Decided promptId decision (Ok ()) ->
@@ -369,12 +376,16 @@ encodeDecision prompt decision =
         ]
 
 
-decisionRequest : Prompt -> Decision -> Cmd Msg
-decisionRequest prompt decision =
-    Http.post
-        { url = "/api/approval"
+decisionRequest : List Http.Header -> Prompt -> Decision -> Cmd Msg
+decisionRequest headers prompt decision =
+    Http.request
+        { method = "POST"
+        , headers = headers
+        , url = "/api/approval"
         , body = Http.jsonBody (encodeDecision prompt decision)
         , expect = Http.expectStringResponse (Decided prompt.id decision) decisionResult
+        , timeout = Nothing
+        , tracker = Nothing
         }
 
 
