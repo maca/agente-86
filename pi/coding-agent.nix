@@ -8,7 +8,7 @@
 { lib, callPackage, pi-coding-agent }:
 
 let
-  pinned = "1.10.0";
+  vendored = callPackage ./package.nix { };
 in
-if lib.versionAtLeast pi-coding-agent.version pinned then pi-coding-agent
-else callPackage ./package.nix { }
+if lib.versionAtLeast pi-coding-agent.version vendored.version then pi-coding-agent
+else vendored
