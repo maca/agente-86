@@ -68,4 +68,57 @@ suite =
             Markdown.toHtml "before <span>raw</span> after"
                 |> Query.fromHtml
                 |> Query.hasNot [ Selector.tag "span" ]
+        , test "shared documents make javascript and data links inert" <| \_ ->
+            Markdown.toSharedHtml "[script](javascript:alert(1)) and [data](data:text/html;base64,PHNjcmlwdD4=)"
+                |> Query.fromHtml
+                |> Expect.all
+                    [ Query.hasNot [ Selector.tag "a" ]
+                    , Query.has [ Selector.text "script", Selector.text "data" ]
+                    ]
+        , test "shared documents omit remote images" <| \_ ->
+            Markdown.toSharedHtml "![tracker](https://example.invalid/track.png)"
+                |> Query.fromHtml
+                |> Expect.all
+                    [ Query.hasNot [ Selector.tag "img" ]
+                    , Query.has [ Selector.text "Image omitted: tracker" ]
+                    ]
+        , test "shared documents retain only explicit HTTP links with no referrer" <| \_ ->
+            Markdown.toSharedHtml "[site](https://example.com)"
+                |> Query.fromHtml
+                |> Query.find [ Selector.tag "a" ]
+                |> Query.has
+                    [ Selector.attribute (Attr.rel "noopener noreferrer nofollow")
+                    , Selector.attribute (Attr.target "_blank")
+                    ]
+        , test "shared documents still discard raw HTML" <| \_ ->
+            Markdown.toSharedHtml "<script>alert('x')</script>\n\n**safe**"
+                |> Query.fromHtml
+                |> Expect.all
+                    [ Query.hasNot [ Selector.tag "script" ]
+                    , Query.has [ Selector.tag "strong", Selector.text "safe" ]
+                    ]
+        , test "shared hostile links still leave a rendered heading and safe link" <| \_ ->
+            Markdown.toSharedHtml "# Hostile\n\n[Safe](https://example.com/)\n\n[Bad](javascript:window.__fileScriptRuns++)\n\n[Data](data:text/html;base64,PHNjcmlwdD4=)\n\n![Remote](https://example.invalid/track.png)"
+                |> Query.fromHtml
+                |> Expect.all
+                    [ Query.has [ Selector.tag "h1", Selector.text "Hostile" ]
+                    , Query.has [ Selector.tag "a" ]
+                    , Query.has [ Selector.text "Image omitted: Remote" ]
+                    ]
+        , test "shared raw script with JavaScript operators still leaves rendered Markdown" <| \_ ->
+            Markdown.toSharedHtml "# Hostile\n\n<script>window.__fileScriptRuns++</script>\n\n**safe**"
+                |> Query.fromHtml
+                |> Expect.all
+                    [ Query.has [ Selector.tag "h1", Selector.text "Hostile" ]
+                    , Query.has [ Selector.tag "strong", Selector.text "safe" ]
+                    , Query.hasNot [ Selector.tag "script" ]
+                    , Query.hasNot [ Selector.text "__fileScriptRuns" ]
+                    ]
+        , test "shared raw void HTML falls back to inert source text" <| \_ ->
+            Markdown.toSharedHtml "# Hostile\n\n<img src=\"https://example.invalid/raw-image.png\">\n\n**safe**"
+                |> Query.fromHtml
+                |> Expect.all
+                    [ Query.has [ Selector.text "Hostile", Selector.text "safe" ]
+                    , Query.hasNot [ Selector.tag "img" ]
+                    ]
         ]

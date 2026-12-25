@@ -20,7 +20,8 @@
   --focus: #3563d9;
   --selection: rgba(53, 99, 217, 0.25);
   --user-bg: #eef3ff;
-  --code-bg: #f0f2f5;
+  --code-bg: #f7f8fa;
+  --code-text: #252a32;
   --inline-code-bg: rgba(32, 36, 43, 0.07);
   --shadow: rgba(32, 36, 43, 0.08);
   --shadow-strong: rgba(32, 36, 43, 0.15);
@@ -32,16 +33,23 @@
   --cold-command-bg: #ffffff;
   --cold-annotation-bg: #fdeec8;
   --cold-shadow: rgba(138, 90, 0, 0.15);
-  --diff-add-bg: #e3f5e8;
-  --diff-add-text: #13643f;
-  --diff-del-bg: #fdeceb;
-  --diff-del-text: #a01f15;
-  --diff-hunk: #3563d9;
-  --hl-keyword: #8a2b9e;
-  --hl-string: #26732f;
-  --hl-comment: #5c6470;
-  --hl-number: #a14b00;
-  --hl-type: #0b609a;
+  --diff-context-bg: var(--code-bg);
+  --diff-add-bg: #d0e6d5;
+  --diff-add-edge: #365f3d;
+  --diff-add-marker: #17351f;
+  --diff-del-bg: #e0b9b6;
+  --diff-del-edge: #663b3b;
+  --diff-del-marker: #4a2323;
+  --diff-hunk: #243d67;
+  --diff-hunk-bg: #dde3ed;
+  --diff-file: #303844;
+  --diff-file-bg: #e3e6eb;
+  --diff-meta: #4c5563;
+  --hl-keyword: #811697;
+  --hl-string: #0d5a20;
+  --hl-comment: #444d5a;
+  --hl-number: #853500;
+  --hl-type: #075180;
   --ansi-0: #20242b;
   --ansi-1: #c01c28;
   --ansi-2: #1a7f37;
@@ -79,6 +87,7 @@
     --selection: rgba(122, 162, 255, 0.35);
     --user-bg: #1a2338;
     --code-bg: #12151b;
+    --code-text: #f0f2f5;
     --inline-code-bg: rgba(255, 255, 255, 0.08);
     --shadow: rgba(0, 0, 0, 0.35);
     --shadow-strong: rgba(0, 0, 0, 0.5);
@@ -90,16 +99,23 @@
     --cold-command-bg: #17130a;
     --cold-annotation-bg: #3b2d11;
     --cold-shadow: rgba(227, 162, 26, 0.18);
-    --diff-add-bg: rgba(63, 185, 80, 0.16);
-    --diff-add-text: #7ee787;
-    --diff-del-bg: rgba(255, 123, 114, 0.16);
-    --diff-del-text: #ffa198;
-    --diff-hunk: #8fb3ff;
-    --hl-keyword: #ff7b72;
-    --hl-string: #a5d6ff;
-    --hl-comment: #8b949e;
-    --hl-number: #79c0ff;
-    --hl-type: #ffa657;
+    --diff-context-bg: var(--code-bg);
+    --diff-add-bg: #17401f;
+    --diff-add-edge: #9fc6a4;
+    --diff-add-marker: #e4f4e5;
+    --diff-del-bg: #451c20;
+    --diff-del-edge: #f0b6bd;
+    --diff-del-marker: #fff0f2;
+    --diff-hunk: #c7d8f5;
+    --diff-hunk-bg: #232c3b;
+    --diff-file: #e4e7ec;
+    --diff-file-bg: #1f232c;
+    --diff-meta: #c0c5cc;
+    --hl-keyword: #ff887f;
+    --hl-string: #57aef6;
+    --hl-comment: #9da5af;
+    --hl-number: #bd8ffc;
+    --hl-type: #ff9124;
     --ansi-0: #848d97;
     --ansi-1: #ff7b72;
     --ansi-2: #3fb950;
@@ -163,8 +179,19 @@ a {
   background: var(--inline-code-bg);
 }
 
+.highlight,
+.diff {
+  background: var(--code-bg);
+  color: var(--code-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  tab-size: 4;
+}
+
 .hk {
   color: var(--hl-keyword);
+  font-weight: 700;
 }
 
 .hs {
@@ -192,22 +219,109 @@ a {
 }
 
 .diff {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
   font-size: 14px;
+  line-height: 1.5;
+}
+
+.diff-lines {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+}
+
+.diff-line {
+  display: block;
+  width: 100%;
+  min-height: 1.5em;
+  border-left: 0;
+  padding-right: 0.65rem;
+  background: var(--diff-context-bg);
+  line-height: 1.5;
+}
+
+.diff-sign {
+  position: sticky;
+  z-index: 1;
+  left: 0;
+  display: inline-block;
+  min-width: 1.65rem;
+  border-left: 3px dotted var(--border);
+  padding: 0 0.25rem;
+  background: var(--diff-context-bg);
+  text-align: center;
+}
+
+.diff-content {
+  display: block;
+  min-width: 0;
+  color: inherit;
+  font: inherit;
+  white-space: inherit;
 }
 
 .diff .line-add {
   background: var(--diff-add-bg);
-  color: var(--diff-add-text);
+}
+
+.diff .line-add .diff-sign {
+  border-left: 3px solid var(--diff-add-edge);
+  background: var(--diff-add-bg);
+  color: var(--diff-add-marker);
+  font-weight: 700;
 }
 
 .diff .line-del {
   background: var(--diff-del-bg);
-  color: var(--diff-del-text);
+}
+
+.diff .line-del .diff-sign {
+  border-left: 3px dashed var(--diff-del-edge);
+  background: var(--diff-del-bg);
+  color: var(--diff-del-marker);
+  font-weight: 700;
 }
 
 .diff .line-hunk {
+  border-left: 3px solid var(--diff-hunk);
+  background: var(--diff-hunk-bg);
   color: var(--diff-hunk);
+  font-weight: 700;
+}
+
+.diff .line-file {
+  border-left: 3px solid var(--diff-file);
+  border-bottom: 1px solid var(--border);
+  background: var(--diff-file-bg);
+  color: var(--diff-file);
+  font-weight: 700;
+}
+
+.diff .line-gap {
+  background: var(--diff-file-bg);
+  color: var(--diff-meta);
+}
+
+.diff .line-meta {
+  border-left: 3px double var(--diff-meta);
+  background: var(--diff-file-bg);
+  color: var(--diff-meta);
+  font-style: italic;
+}
+
+.diff-side-old .diff-sign-generated::before {
+  content: "-";
+}
+
+.diff-side-new .diff-sign-generated::before {
+  content: "+";
+}
+
+.diff-sign-generated {
+  user-select: none;
 }
 
 button,
@@ -474,7 +588,6 @@ button:disabled {
 .tool-code pre,
 .read-code pre,
 .raw-json,
-.diff-side pre,
 .tool-arguments {
   max-width: 100%;
   overflow-x: auto;
@@ -613,7 +726,7 @@ button:disabled {
 }
 
 .tool-diff {
-  overflow-x: auto;
+  max-width: 100%;
 }
 
 .diff-fallback {
@@ -621,9 +734,26 @@ button:disabled {
   gap: 0.5rem;
 }
 
-.diff-side pre {
-  padding: 0.45rem;
-  background: var(--panel);
+.diff-side {
+  min-width: 0;
+}
+
+.diff-side-body {
+  width: 100%;
+}
+
+.tool-code .highlight,
+.read-code .highlight {
+  margin: 0;
+  padding: 0.55rem 0.65rem;
+}
+
+.read-code {
+  background: var(--code-bg);
+}
+
+.read-code .line-numbers {
+  background: var(--code-bg);
 }
 
 .diff-label,
@@ -1031,6 +1161,63 @@ button:disabled {
 .connection-status.connection-lost {
   background: var(--danger-bg);
   color: var(--danger);
+}
+
+.connection-status[hidden] {
+  display: none;
+}
+
+.login {
+  display: flex;
+  min-height: 100vh;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.login-card {
+  display: flex;
+  width: min(22rem, 100%);
+  flex-direction: column;
+  gap: 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  padding: 1.5rem;
+  background: var(--panel);
+  box-shadow: 0 0.5rem 1.5rem var(--shadow);
+}
+
+.login-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.25rem;
+}
+
+.login-label {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.login-input {
+  min-height: 2.25rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  padding: 0.4rem 0.65rem;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.login-error {
+  margin: 0;
+  border-radius: 0.4rem;
+  padding: 0.4rem 0.65rem;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 14px;
+}
+
+.login-submit {
+  margin-top: 0.4rem;
 }
 
 @media (min-width: 700px) {
@@ -1506,4 +1693,308 @@ body[data-approval-offscreen="up"] .approval-jump::after {
   font-size: 14px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.file-card {
+  min-width: 0;
+  margin: 0.55rem 0;
+  border: 1px solid var(--border);
+  border-left: 0.25rem solid var(--accent);
+  border-radius: 0.45rem;
+  padding: 0.75rem;
+  background: var(--panel-alt);
+}
+
+.file-card-heading,
+.file-viewer-heading {
+  min-width: 0;
+}
+
+.file-card-title,
+.file-viewer-title {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.file-card-name,
+.file-viewer-name {
+  margin-top: 0.25rem;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.file-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.file-card-meta span + span::before {
+  content: "· ";
+}
+
+.file-card-actions,
+.file-viewer-actions,
+.file-view-mode {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.file-card-actions {
+  margin-top: 0.75rem;
+}
+
+.file-card .button,
+.file-viewer-dialog .button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.file-transfer {
+  min-width: 0;
+  margin-top: 0.65rem;
+}
+
+.file-progress-label,
+.file-ready,
+.file-changed,
+.file-truncated,
+.file-error {
+  margin: 0 0 0.55rem;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.file-transfer progress {
+  display: block;
+  width: 100%;
+  height: 1rem;
+  margin-bottom: 0.65rem;
+  accent-color: var(--accent);
+}
+
+.file-error {
+  border-left: 0.25rem solid var(--danger);
+  padding-left: 0.55rem;
+  color: var(--danger);
+}
+
+.file-changed,
+.file-truncated {
+  border-left: 0.25rem solid var(--warning);
+  padding: 0.45rem 0.55rem;
+  background: var(--panel);
+}
+
+.file-viewer-open {
+  overflow: hidden;
+}
+
+.file-viewer-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: var(--backdrop);
+  overscroll-behavior: contain;
+}
+
+.file-viewer-dialog {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.file-viewer-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  border-bottom: 1px solid var(--border);
+  padding: 0.75rem 1rem;
+  background: var(--panel);
+}
+
+.file-viewer-heading {
+  flex: 1 1 16rem;
+}
+
+.file-viewer-title {
+  font-size: 1.2rem;
+}
+
+.file-viewer-actions {
+  flex: 0 1 auto;
+}
+
+.file-viewer-dialog > .file-changed {
+  flex: 0 0 auto;
+  margin: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.file-viewer-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--code-bg);
+  overscroll-behavior: contain;
+}
+
+.file-image-viewer {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.file-image-size {
+  align-self: flex-start;
+  margin: 0.65rem;
+}
+
+.file-image-scroll {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 0.65rem 0.65rem;
+}
+
+.file-image-scroll.full-size {
+  display: block;
+}
+
+.file-image {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  height: auto;
+  object-fit: contain;
+}
+
+.file-image.full-size {
+  max-width: none;
+  max-height: none;
+}
+
+.file-pdf {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 20rem;
+  border: 0;
+  background: var(--panel);
+}
+
+.file-text-viewer,
+.file-markdown-viewer {
+  min-width: 0;
+  min-height: 100%;
+}
+
+.file-view-mode {
+  padding: 0.65rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.file-view-mode .button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.file-text-viewer > .file-truncated,
+.file-markdown-viewer > .file-truncated {
+  margin: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.file-viewer-code {
+  min-width: 0;
+  min-height: 100%;
+  overflow: auto;
+}
+
+.file-viewer-code .highlight {
+  min-height: 100%;
+  margin: 0;
+  padding: 1rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.file-markdown {
+  max-width: 76ch;
+  min-width: 0;
+  padding: 1rem;
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+
+.file-markdown a {
+  color: var(--link);
+  text-decoration: underline;
+}
+
+.file-markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.markdown-omitted-image {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.file-unavailable {
+  max-width: 60ch;
+  padding: 1rem;
+  color: var(--text);
+  background: var(--panel);
+}
+
+@media (max-width: 600px) {
+  .file-viewer-header {
+    align-items: stretch;
+    gap: 0.55rem;
+    padding: 0.65rem;
+  }
+
+  .file-viewer-heading {
+    flex-basis: 100%;
+  }
+
+  .file-viewer-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+
+  .file-card-actions .button,
+  .file-viewer-actions .button {
+    flex: 1 1 8rem;
+  }
+
+  .file-viewer-code .highlight,
+  .file-markdown {
+    padding: 0.75rem;
+  }
 }

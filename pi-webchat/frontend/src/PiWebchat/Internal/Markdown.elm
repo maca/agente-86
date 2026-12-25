@@ -1,12 +1,12 @@
 module PiWebchat.Internal.Markdown exposing
-    ( toHtml
+    ( toHtml, toSharedHtml
     )
 
 {-| Markdown parsing and safe HTML rendering.
 
 # Render
 
-@docs toHtml
+@docs toHtml, toSharedHtml
 
 -}
 
@@ -22,10 +22,22 @@ import PiWebchat.Internal.Highlight as Highlight
 {-| Parse Markdown and render it without allowing raw HTML elements through.
 -}
 toHtml : String -> Html msg
-toHtml input =
+toHtml =
+    render sanitizeBlocks renderer
+
+
+{-| Shared files omit images and allow only explicit HTTP(S) links.
+-}
+toSharedHtml : String -> Html msg
+toSharedHtml =
+    render sanitizeSharedBlocks sharedRenderer
+
+
+render : (List Block.Block -> List Block.Block) -> Renderer.Renderer (Html msg) -> String -> Html msg
+render sanitize blockRenderer input =
     case Markdown.Parser.parse input of
         Ok blocks ->
-            case Renderer.render renderer (sanitizeBlocks blocks) of
+            case Renderer.render blockRenderer (sanitize blocks) of
                 Ok rendered ->
                     Html.div [] rendered
 
@@ -49,6 +61,49 @@ renderer =
     }
 
 
+sharedRenderer : Renderer.Renderer (Html msg)
+sharedRenderer =
+    { renderer
+        | link = renderSharedLink
+        , image = renderSharedImage
+    }
+
+
+renderSharedLink : { title : Maybe String, destination : String } -> List (Html msg) -> Html msg
+renderSharedLink link children =
+    let
+        destination =
+            String.trim link.destination
+
+        lower =
+            String.toLower destination
+    in
+    if String.startsWith "https://" lower || String.startsWith "http://" lower then
+        Html.a
+            [ Attr.href destination
+            , Attr.target "_blank"
+            , Attr.rel "noopener noreferrer nofollow"
+            , Attr.title (Maybe.withDefault "" link.title)
+            ]
+            children
+
+    else
+        Html.span [ Attr.class "markdown-inert-link" ] children
+
+
+renderSharedImage : { alt : String, src : String, title : Maybe String } -> Html msg
+renderSharedImage image =
+    Html.span [ Attr.class "markdown-omitted-image" ]
+        [ Html.text
+            (if String.isEmpty image.alt then
+                "[Image omitted]"
+
+             else
+                "[Image omitted: " ++ image.alt ++ "]"
+            )
+        ]
+
+
 renderCodeBlock : { body : String, language : Maybe String } -> Html msg
 renderCodeBlock { body, language } =
     Highlight.codeBlock (Maybe.withDefault "" language) body
@@ -69,6 +124,21 @@ renderLink link children =
 
         Nothing ->
             Html.a baseAttributes children
+
+
+sanitizeSharedBlocks : List Block.Block -> List Block.Block
+sanitizeSharedBlocks blocks =
+    blocks
+        |> List.filter
+            (\block ->
+                case block of
+                    Block.HtmlBlock _ ->
+                        False
+
+                    _ ->
+                        True
+            )
+        |> sanitizeBlocks
 
 
 sanitizeBlocks : List Block.Block -> List Block.Block

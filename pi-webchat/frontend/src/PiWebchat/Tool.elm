@@ -1,9 +1,7 @@
-module PiWebchat.Tool exposing
-    ( card
-    , cardWithArgs
-    )
+module PiWebchat.Tool exposing (card, cardWithArgs)
 
 {-| Tool call and result cards.
+
 
 # Cards
 
@@ -37,7 +35,15 @@ cardWithArgs expanded state resultMessage arguments =
             makeCardData state resultMessage arguments
     in
     details
-        [ class ("tool-card" ++ (if data.isError then " tool-error" else ""))
+        [ class
+            ("tool-card"
+                ++ (if data.isError then
+                        " tool-error"
+
+                    else
+                        ""
+                   )
+            )
         , property "open" (Encode.bool expanded)
         ]
         [ summary [ class "tool-summary" ]
@@ -311,7 +317,7 @@ editBody data =
         (pathView data.path
             ++ (case data.diff of
                     Just diffText ->
-                        [ div [ class "tool-diff" ] [ Diff.view diffText ] ]
+                        [ div [ class "tool-diff" ] [ Diff.viewFor data.path diffText ] ]
 
                     Nothing ->
                         case ( data.oldText, data.newText ) of
@@ -320,8 +326,8 @@ editBody data =
 
                             _ ->
                                 [ div [ class "diff-fallback" ]
-                                    [ diffSide "Old" data.oldText
-                                    , diffSide "New" data.newText
+                                    [ diffSide Diff.Old "Old" data.language data.oldText
+                                    , diffSide Diff.New "New" data.language data.newText
                                     ]
                                 ]
                )
@@ -422,11 +428,11 @@ metaView data =
         ]
 
 
-diffSide : String -> Maybe String -> Html msg
-diffSide sideLabel maybeText =
+diffSide : Diff.Side -> String -> Maybe String -> Maybe String -> Html msg
+diffSide whichSide sideLabel language maybeText =
     div [ class "diff-side" ]
         [ span [ class "diff-label" ] [ text sideLabel ]
-        , pre [] [ text (Maybe.withDefault "" maybeText) ]
+        , Diff.side whichSide (Maybe.withDefault "" language) (Maybe.withDefault "" maybeText)
         ]
 
 

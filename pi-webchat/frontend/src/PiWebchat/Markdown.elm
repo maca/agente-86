@@ -1,12 +1,12 @@
 module PiWebchat.Markdown exposing
-    ( toHtml
+    ( toHtml, toSharedHtml
     )
 
 {-| Render Markdown as safe HTML.
 
 # Render
 
-@docs toHtml
+@docs toHtml, toSharedHtml
 
 -}
 
@@ -19,3 +19,11 @@ import PiWebchat.Internal.Markdown as Internal
 toHtml : String -> Html msg
 toHtml input =
     Internal.toHtml input
+
+
+{-| Convert an untrusted shared document without raw HTML, remote images, or
+unsafe link destinations.
+-}
+toSharedHtml : String -> Html msg
+toSharedHtml input =
+    Internal.toSharedHtml input
