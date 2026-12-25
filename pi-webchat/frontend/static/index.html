@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <title>pi-webchat</title>
     <link rel="stylesheet" href="styles.css">
   </head>
@@ -24,6 +24,9 @@
           node: document.getElementById('main'),
           flags: { sessionId: params.get('session'), token: token }
         });
+        window.addEventListener('pi-webchat:overlay-back', function (event) {
+          app.ports.overlayBack.send(event.detail);
+        });
         var status = document.getElementById('connection-status');
         var controller = null;
         var retryTimer = null;
@@ -35,6 +38,7 @@
           status.hidden = false;
           status.textContent = text;
           status.classList.toggle('connection-lost', lost);
+          status.classList.toggle('connection-connected', text === 'Connected');
         }
 
         function bearer() {
@@ -454,6 +458,98 @@
       }());
     </script>
     <script>
+      // Overlay history is replaced when drawers switch and consumed on close.
+      (function () {
+        var activeOverlay = null;
+        var returnFocus = null;
+        var phone = window.matchMedia('(max-width: 699px)');
+        function overlayName() {
+          if (document.getElementById('file-viewer-dialog')) return 'file';
+          var tasks = document.getElementById('tasks-drawer');
+          if (tasks && tasks.classList.contains('open')) return 'tasks';
+          var sessions = document.getElementById('sessions-drawer');
+          if (sessions && sessions.classList.contains('open')) return 'sessions';
+          return null;
+        }
+        function visible(element) {
+          return element && element.isConnected && !element.closest('[inert]') && element.getClientRects().length > 0;
+        }
+        function restoreDrawerFocus() {
+          var target = visible(returnFocus) ? returnFocus : document.querySelector('.brand-sessions');
+          if (visible(target)) target.focus();
+          returnFocus = null;
+        }
+        function focusDrawer(name) {
+          if (name !== 'sessions' && name !== 'tasks') return;
+          window.requestAnimationFrame(function () {
+            var drawer = document.getElementById(name === 'tasks' ? 'tasks-drawer' : 'sessions-drawer');
+            var close = drawer && drawer.querySelector('.drawer-header button');
+            if (close) close.focus();
+          });
+        }
+        function syncOverlay() {
+          var name = overlayName();
+          document.body.classList.toggle('drawer-open', phone.matches && (name === 'sessions' || name === 'tasks'));
+          if (name === activeOverlay) return;
+          var previous = activeOverlay;
+          activeOverlay = name;
+          if (name) {
+            var state = Object.assign({}, history.state, { piWebchatOverlay: name });
+            if (history.state && history.state.piWebchatOverlay) history.replaceState(state, '');
+            else history.pushState(state, '');
+            if (!previous && (name === 'sessions' || name === 'tasks')) returnFocus = document.activeElement;
+            focusDrawer(name);
+          } else {
+            if (history.state && history.state.piWebchatOverlay) history.back();
+            if (previous === 'sessions' || previous === 'tasks') restoreDrawerFocus();
+          }
+        }
+        if (history.state && history.state.piWebchatOverlay) {
+          var initialState = Object.assign({}, history.state);
+          delete initialState.piWebchatOverlay;
+          history.replaceState(initialState, '');
+        }
+        window.addEventListener('popstate', function () {
+          if (!activeOverlay) return;
+          var closing = activeOverlay;
+          activeOverlay = null;
+          window.dispatchEvent(new CustomEvent('pi-webchat:overlay-back', { detail: closing }));
+          if (closing === 'sessions' || closing === 'tasks') window.requestAnimationFrame(restoreDrawerFocus);
+        });
+        document.addEventListener('keydown', function (event) {
+          var name = overlayName();
+          if (event.key === 'Escape' && name) {
+            event.preventDefault();
+            event.stopPropagation();
+            window.dispatchEvent(new CustomEvent('pi-webchat:overlay-back', { detail: name }));
+            return;
+          }
+          if (event.key !== 'Tab' || (name !== 'sessions' && name !== 'tasks')) return;
+          var drawer = document.getElementById(name === 'tasks' ? 'tasks-drawer' : 'sessions-drawer');
+          if (!drawer) return;
+          var items = Array.from(drawer.querySelectorAll('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]'))
+            .filter(visible);
+          if (!items.length) {
+            event.preventDefault();
+            drawer.focus();
+            return;
+          }
+          var first = items[0];
+          var last = items[items.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        }, true);
+        new MutationObserver(syncOverlay).observe(document.body, { childList: true, subtree: true });
+        phone.addEventListener('change', syncOverlay);
+        syncOverlay();
+      }());
+    </script>
+    <script>
       // Copy buttons name the element to copy; without a secure context the
       // Clipboard API is absent, so the text is selected for a manual copy.
       document.addEventListener('click', function (event) {
@@ -484,9 +580,16 @@
       // which way it is. The composer's height places the bar above it.
       (function () {
         var queued = false;
+        var watchedComposer = null;
+        var resizeObserver = 'ResizeObserver' in window ? new ResizeObserver(queue) : null;
         function check() {
           queued = false;
           var composer = document.querySelector('.composer');
+          if (composer !== watchedComposer) {
+            if (watchedComposer && resizeObserver) resizeObserver.unobserve(watchedComposer);
+            watchedComposer = composer;
+            if (composer && resizeObserver) resizeObserver.observe(composer);
+          }
           var bottom = composer ? composer.getBoundingClientRect().top : window.innerHeight;
           document.body.style.setProperty('--composer-height', Math.max(0, window.innerHeight - bottom) + 'px');
           var cards = document.querySelectorAll('.transcript .approval-live');
@@ -506,7 +609,44 @@
         }
         window.addEventListener('scroll', queue, { passive: true });
         window.addEventListener('resize', queue);
+        document.addEventListener('input', queue);
+        if (window.visualViewport) window.visualViewport.addEventListener('resize', queue);
         new MutationObserver(queue).observe(document.body, { childList: true, subtree: true });
+        queue();
+      }());
+    </script>
+    <script>
+      // Native field sizing avoids layout reads; older engines measure only the textarea.
+      (function () {
+        if (window.CSS && CSS.supports('field-sizing', 'content')) return;
+        var queued = false;
+        function grow() {
+          queued = false;
+          var input = document.querySelector('.composer-input');
+          if (!input) return;
+          if (!window.matchMedia('(max-width: 699px)').matches) {
+            input.style.height = '';
+            input.style.overflowY = '';
+            return;
+          }
+          input.style.height = 'auto';
+          var limit = window.innerHeight * 0.4;
+          var height = Math.min(input.scrollHeight, limit);
+          input.style.height = Math.max(44, height) + 'px';
+          input.style.overflowY = input.scrollHeight > limit ? 'auto' : 'hidden';
+        }
+        function queue() {
+          if (queued) return;
+          queued = true;
+          window.requestAnimationFrame(grow);
+        }
+        document.addEventListener('input', function (event) {
+          if (event.target.classList && event.target.classList.contains('composer-input')) queue();
+        });
+        document.addEventListener('click', function (event) {
+          if (event.target.closest && event.target.closest('.composer-send, .composer-steer, .composer-follow-up, .session-item')) queue();
+        });
+        window.addEventListener('resize', queue);
         queue();
       }());
     </script>
@@ -519,6 +659,12 @@
           var header = document.getElementById('app-header');
           if (!header) return;
           var y = window.scrollY;
+          if (window.matchMedia('(max-width: 699px)').matches) {
+            hidden = false;
+            header.classList.remove('is-hidden');
+            lastY = y;
+            return;
+          }
           if (y === lastY) return;
           var delta = y - lastY;
           if (y <= header.offsetHeight) hidden = false;

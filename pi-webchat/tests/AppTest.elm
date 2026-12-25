@@ -1,11 +1,13 @@
 module AppTest exposing (suite)
 
 import Expect
+import Html.Attributes as Attr
 import Json.Decode as Decode
 import Json.Encode as Encode
 import PiWebchat.App as App
 import PiWebchat.Protocol as Protocol
 import PiWebchat.Session as Session
+import PiWebchat.Tasks as Tasks
 import Test exposing (Test, describe, test)
 import Test.Html.Event as Event
 import Test.Html.Query as Query
@@ -20,6 +22,7 @@ suite =
         , describe "event ordering" orderingTests
         , describe "queued messages" queueTests
         , describe "approvals in the feed" approvalFeedTests
+        , describe "phone chrome" phoneChromeTests
         ]
 
 
@@ -54,10 +57,117 @@ approvalFeedTests =
             , \_ -> App.view model |> Query.fromHtml |> Query.hasNot [ Selector.id "approval-card-other" ]
             , \_ -> App.view model |> Query.fromHtml |> Query.find [ Selector.class "approval-elsewhere" ] |> Event.simulate Event.click |> Event.expect (App.SelectSession "child")
             , \_ -> App.view model |> Query.fromHtml |> Query.find [ Selector.class "approval-jump" ] |> Event.simulate Event.click |> Event.expect (App.JumpTo "approval-card-live")
+            , \_ -> App.view model |> Query.fromHtml |> Query.find [ Selector.class "phone-approval" ] |> Event.simulate Event.click |> Event.expect (App.JumpTo "approval-card-live")
             , \_ -> App.view model |> Query.fromHtml |> Query.findAll [ Selector.class "session-item-approvals" ] |> Query.count (Expect.equal 2)
             , \_ -> App.view model |> Query.fromHtml |> Query.find [ Selector.class "approval-badge" ] |> Query.has [ Selector.text "1" ]
             ]
             ()
+    ]
+
+
+phoneChromeTests : List Test
+phoneChromeTests =
+    [ test "the hamburger controls an inaccessible-when-closed session dialog" <| \_ ->
+        let
+            loaded =
+                snapshotLoaded "root" rootSnapshotJson sessionsModel
+
+            opened =
+                Tuple.first (App.update App.ToggleDrawer loaded)
+        in
+        Expect.all
+            [ \_ ->
+                App.view loaded
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.class "brand-sessions" ]
+                    |> Query.has
+                        [ Selector.attribute (Attr.attribute "aria-label" "Open sessions menu")
+                        , Selector.attribute (Attr.attribute "aria-expanded" "false")
+                        , Selector.attribute (Attr.attribute "aria-controls" "sessions-drawer")
+                        ]
+            , \_ ->
+                App.view loaded
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.id "sessions-drawer" ]
+                    |> Query.has
+                        [ Selector.attribute (Attr.attribute "aria-hidden" "true")
+                        , Selector.attribute (Attr.attribute "inert" "")
+                        ]
+            , \_ ->
+                App.view opened
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.id "sessions-drawer" ]
+                    |> Query.has [ Selector.attribute (Attr.attribute "aria-hidden" "false") ]
+            , \_ ->
+                App.view opened
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.class "brand-sessions" ]
+                    |> Query.has [ Selector.attribute (Attr.attribute "aria-label" "Close sessions menu") ]
+            ]
+            ()
+    , test "drawer actions keep their order and session details stay with them" <| \_ ->
+        let
+            html =
+                snapshotLoaded "root" rootSnapshotJson sessionsModel
+                    |> App.view
+                    |> Query.fromHtml
+
+            actions =
+                html
+                    |> Query.find [ Selector.class "drawer-actions" ]
+                    |> Query.children []
+        in
+        Expect.all
+            [ \_ -> actions |> Query.index 0 |> Query.has [ Selector.text "Tasks" ]
+            , \_ -> actions |> Query.index 1 |> Query.has [ Selector.text "Show thinking" ]
+            , \_ -> actions |> Query.index 2 |> Query.has [ Selector.text "Show tool output" ]
+            , \_ -> actions |> Query.index 3 |> Query.has [ Selector.text "Compact" ]
+            , \_ ->
+                html
+                    |> Query.find [ Selector.class "drawer-session-details" ]
+                    |> Query.has [ Selector.text "Session details", Selector.text "Tokens", Selector.text "Cost", Selector.text "Context" ]
+            , \_ -> html |> Query.find [ Selector.class "phone-status" ] |> Query.has [ Selector.text "●", Selector.text "running" ]
+            ]
+            ()
+    , test "Back closes sessions and tasks without changing the selection" <| \_ ->
+        let
+            loaded =
+                snapshotLoaded "root" rootSnapshotJson sessionsModel
+
+            sessionsOpen =
+                Tuple.first (App.update App.ToggleDrawer loaded)
+
+            sessionsClosed =
+                Tuple.first (App.update (App.OverlayBack "sessions") sessionsOpen)
+
+            tasksOpen =
+                Tuple.first (App.update (App.TasksMsg Tasks.ToggleDrawer) sessionsOpen)
+
+            tasksClosed =
+                Tuple.first (App.update (App.OverlayBack "tasks") tasksOpen)
+        in
+        Expect.all
+            [ \_ -> Expect.equal False sessionsClosed.drawerOpen
+            , \_ -> Expect.equal False (Tasks.isOpen tasksClosed.taskDrawer)
+            , \_ -> Expect.equal (Just "root") (Maybe.map Session.id tasksClosed.current)
+            ]
+            ()
+    , test "the phone parent control selects the parent session" <| \_ ->
+        let
+            loadedRoot =
+                snapshotLoaded "root" rootSnapshotJson sessionsModel
+
+            selecting =
+                Tuple.first (App.update (App.SelectSession "child") loadedRoot)
+
+            selected =
+                snapshotLoaded "child" childSnapshotJson selecting
+        in
+        App.view selected
+            |> Query.fromHtml
+            |> Query.find [ Selector.class "phone-parent-back" ]
+            |> Event.simulate Event.click
+            |> Event.expect (App.SelectSession "root")
     ]
 
 

@@ -1,6 +1,7 @@
 module ComposerTest exposing (suite)
 
 import Expect
+import Html.Attributes as Attr
 import PiWebchat.Composer as Composer
 import PiWebchat.Protocol as Protocol
 import Test exposing (Test, describe, test)
@@ -14,6 +15,7 @@ suite =
     describe "Composer"
         [ describe "running controls" runningTests
         , describe "idle and read-only states" stateTests
+        , describe "phone presentation" phoneTests
         ]
 
 
@@ -121,6 +123,50 @@ stateTests =
                 , \query -> query |> Query.hasNot [ Selector.class "composer-steer" ]
                 , \query -> query |> Query.hasNot [ Selector.class "composer-follow-up" ]
                 , \query -> query |> Query.hasNot [ Selector.class "composer-abort" ]
+                , \query -> query |> Query.hasNot [ Selector.class "composer-clear" ]
+                ]
+    ]
+
+
+phoneTests : List Test
+phoneTests =
+    [ test "uses a one-line input and a compact pending-queue island" <| \_ ->
+        Composer.view (runningConfig "next message")
+            |> Query.fromHtml
+            |> Expect.all
+                [ \query -> query |> Query.find [ Selector.class "composer-input" ] |> Query.has [ Selector.attribute (Attr.rows 1) ]
+                , \query -> query |> Query.find [ Selector.class "composer-phone-queue" ] |> Query.has [ Selector.text "Follow-up 1 · Not sent 1" ]
+                , \query -> query |> Query.has [ Selector.class "has-draft" ]
+                , \query ->
+                    query
+                        |> Query.find [ Selector.class "composer-phone-clear" ]
+                        |> Event.simulate Event.click
+                        |> Event.expect Composer.ClearQueue
+                ]
+    , test "an empty draft with only failed sends can still clear them" <| \_ ->
+        let
+            base =
+                runningConfig ""
+
+            failedOnly =
+                List.filter (\item -> item.status == Protocol.QueueFailed) base.queue
+        in
+        Composer.view { base | queue = failedOnly }
+            |> Query.fromHtml
+            |> Expect.all
+                [ \query -> query |> Query.hasNot [ Selector.class "has-draft" ]
+                , \query -> query |> Query.find [ Selector.class "composer-phone-queue" ] |> Query.has [ Selector.text "Not sent 1" ]
+                , \query -> query |> Query.has [ Selector.class "composer-clear" ]
+                ]
+    , test "an empty queue shows no queue island" <| \_ ->
+        let
+            base =
+                runningConfig ""
+        in
+        Composer.view { base | queue = [] }
+            |> Query.fromHtml
+            |> Expect.all
+                [ \query -> query |> Query.hasNot [ Selector.class "composer-phone-queue" ]
                 , \query -> query |> Query.hasNot [ Selector.class "composer-clear" ]
                 ]
     ]

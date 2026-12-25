@@ -4,6 +4,7 @@ port module Main exposing
     , streamOpen
     , authRequired
     , fileEvent
+    , overlayBack
     )
 
 {-| Elm entry point and server-event port.
@@ -35,6 +36,7 @@ main =
                     , streamOpen (\_ -> App.StreamOpened)
                     , authRequired (\_ -> App.AuthRequired)
                     , fileEvent (App.FilesMsg << Files.PortEvent)
+                    , overlayBack App.OverlayBack
                     ]
         }
 
@@ -57,3 +59,7 @@ port authRequired : (String -> msg) -> Sub msg
 {-| Receive progress, completed previews, and failures from the file shell.
 -}
 port fileEvent : (Decode.Value -> msg) -> Sub msg
+
+
+{-| Close the overlay consumed by the shell's Back button or Escape key. -}
+port overlayBack : (String -> msg) -> Sub msg

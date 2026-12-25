@@ -4,6 +4,7 @@ module PiWebchat.Composer exposing
     , Msg(..)
     , init
     , view
+    , sessionSettings
     )
 
 {-| Prompt composition and run controls.
@@ -19,7 +20,7 @@ module PiWebchat.Composer exposing
 -}
 
 import Html exposing (Html, button, div, label, option, select, span, text, textarea)
-import Html.Attributes exposing (attribute, class, disabled, placeholder, selected, type_, value)
+import Html.Attributes exposing (attribute, class, classList, disabled, placeholder, rows, selected, type_, value)
 import Html.Events exposing (on, onClick, onInput, preventDefaultOn, targetValue)
 import Json.Decode as Decode
 import PiWebchat.Protocol exposing
@@ -97,33 +98,31 @@ view config =
                 ++ queueActions config
 
         settings =
-            List.filterMap identity
-                [ if capabilities.model then
-                    Just (modelSelect config)
+            sessionSettings config
+                ++ List.filterMap identity
+                    [ if capabilities.compact then
+                        Just (composerButton "button composer-compact" "Compact" Compact False)
 
-                  else
-                    Nothing
-                , if capabilities.thinking then
-                    Just (thinkingSelect config)
+                      else
+                        Nothing
+                    , if capabilities.newSession then
+                        Just (composerButton "button composer-new" "New" New False)
 
-                  else
-                    Nothing
-                , if capabilities.compact then
-                    Just (composerButton "button composer-compact" "Compact" Compact False)
-
-                  else
-                    Nothing
-                , if capabilities.newSession then
-                    Just (composerButton "button composer-new" "New" New False)
-
-                  else
-                    Nothing
-                ]
+                      else
+                        Nothing
+                    ]
     in
-    div [ class "composer" ]
-        [ div [ class "composer-inner" ]
+    div
+        [ classList
+            [ ( "composer", True )
+            , ( "has-draft", String.trim config.composer.draft /= "" )
+            ]
+        ]
+        [ phoneQueue config
+        , div [ class "composer-inner glass-island" ]
             [ textarea
                 [ class "composer-input"
+                , rows 1
                 , value config.composer.draft
                 , placeholder
                     (if capabilities.prompt then
@@ -171,33 +170,78 @@ runningActions config =
     let
         canSend =
             String.trim config.composer.draft /= ""
+
+        modes =
+            List.filterMap identity
+                [ if config.capabilities.steer then
+                    Just (composerButton "button composer-steer" "Steer" (Prompt (Just "steer")) (not (canSend && config.capabilities.prompt)))
+
+                  else
+                    Nothing
+                , if config.capabilities.followUp then
+                    Just (composerButton "button composer-follow-up" "Follow-up" (Prompt (Just "followUp")) (not (canSend && config.capabilities.prompt)))
+
+                  else
+                    Nothing
+                ]
     in
-    List.filterMap identity
-        [ if config.capabilities.steer then
-            Just (composerButton "button composer-steer" "Steer" (Prompt (Just "steer")) (not (canSend && config.capabilities.prompt)))
+    div [ class "composer-run-modes" ] modes
+        :: List.filterMap identity
+            [ if config.capabilities.abort then
+                Just (composerButton "button danger composer-abort" "Abort" Abort False)
 
-          else
-            Nothing
-        , if config.capabilities.followUp then
-            Just (composerButton "button composer-follow-up" "Follow-up" (Prompt (Just "followUp")) (not (canSend && config.capabilities.prompt)))
-
-          else
-            Nothing
-        , if config.capabilities.abort then
-            Just (composerButton "button danger composer-abort" "Abort" Abort False)
-
-          else
-            Nothing
-        ]
+              else
+                Nothing
+            ]
 
 
 queueActions : Config -> List (Html Msg)
 queueActions config =
-    if not (List.isEmpty config.queue) && (config.capabilities.steer || config.capabilities.followUp) then
+    if canClearQueue config then
         [ composerButton "button composer-clear" "Clear queued" ClearQueue False ]
 
     else
         []
+
+
+phoneQueue : Config -> Html Msg
+phoneQueue config =
+    if canClearQueue config then
+        div [ class "composer-phone-queue glass-island" ]
+            [ compactQueueSummary config.queue
+            , composerButton "button composer-phone-clear" "Clear queued" ClearQueue False
+            ]
+
+    else
+        text ""
+
+
+canClearQueue : Config -> Bool
+canClearQueue config =
+    not (List.isEmpty config.queue) && (config.capabilities.steer || config.capabilities.followUp)
+
+
+compactQueueSummary : List QueueItem -> Html msg
+compactQueueSummary queueItems =
+    let
+        pending =
+            List.filter isQueuePending queueItems
+
+        steerCount =
+            List.length (List.filter (\item -> item.mode == QueueSteer) pending)
+
+        followUpCount =
+            List.length (List.filter (\item -> item.mode == QueueFollowUp) pending)
+        failedCount =
+            List.length queueItems - List.length pending
+
+        counts =
+            [ ( "Steer", steerCount ), ( "Follow-up", followUpCount ), ( "Not sent", failedCount ) ]
+                |> List.filter (\( _, count ) -> count > 0)
+                |> List.map (\( name, count ) -> name ++ " " ++ String.fromInt count)
+    in
+    span [ class "composer-queue-summary composer-phone-queue-summary" ]
+        [ text (String.join " · " counts) ]
 
 
 isQueuePending : QueueItem -> Bool
@@ -229,6 +273,23 @@ queueSummary queueItems =
                     ++ String.fromInt followUpCount
                 )
             ]
+
+
+{-| Model and thinking controls shared by the composer and session drawer. -}
+sessionSettings : Config -> List (Html Msg)
+sessionSettings config =
+    List.filterMap identity
+        [ if config.capabilities.model then
+            Just (modelSelect config)
+
+          else
+            Nothing
+        , if config.capabilities.thinking then
+            Just (thinkingSelect config)
+
+          else
+            Nothing
+        ]
 
 
 modelSelect : Config -> Html Msg

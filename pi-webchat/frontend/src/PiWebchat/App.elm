@@ -108,6 +108,7 @@ type Msg
     | AuthRequired
     | SessionExpired
     | SignOut
+    | OverlayBack String
 
 
 {-| Start with no selection and optionally request the URL session. -}
@@ -296,6 +297,30 @@ update msg model =
                 , Cmd.map FilesMsg Files.cancelAll
                 ]
             )
+
+        OverlayBack overlay ->
+            closeOverlay overlay model
+
+
+{-| The shell's Back and Escape routes close the top overlay. -}
+closeOverlay : String -> Model -> ( Model, Cmd Msg )
+closeOverlay overlay model =
+    case overlay of
+        "sessions" ->
+            ( { model | drawerOpen = False }, Cmd.none )
+
+        "tasks" ->
+            ( { model | taskDrawer = Tasks.update Tasks.CloseDrawer model.taskDrawer }, Cmd.none )
+
+        "file" ->
+            let
+                ( files, cmd ) =
+                    Files.update Files.CloseViewer model.files
+            in
+            ( { model | files = files }, Cmd.map FilesMsg cmd )
+
+        _ ->
+            ( model, Cmd.none )
 
 
 {-| Nothing read under the old session stays on screen; the place and the
@@ -1340,14 +1365,22 @@ viewHeader : Model -> Html Msg
 viewHeader model =
     header [ class "app-header", id "app-header" ]
         [ button
-            [ class "brand brand-sessions"
+            [ class "brand brand-sessions glass-island phone-hamburger"
             , onClick ToggleDrawer
             , attribute "aria-expanded" (boolAttribute model.drawerOpen)
             , attribute "aria-controls" "sessions-drawer"
+            , attribute "aria-label"
+                (if model.drawerOpen then
+                    "Close sessions menu"
+
+                 else
+                    "Open sessions menu"
+                )
             , title "Sessions"
             ]
-            [ span [ class "brand-mark" ] [ text "pi" ]
-            , case currentMeta model of
+            ([ span [ class "brand-mark" ] [ text "pi" ]
+             , span [ class "hamburger-icon", attribute "aria-hidden" "true" ] [ text "☰" ]
+             , case currentMeta model of
                 Just meta ->
                     span [ class "session-heading" ]
                         [ span [ class "session-name" ] [ text (sessionName meta) ]
@@ -1358,7 +1391,10 @@ viewHeader model =
                 Nothing ->
                     span [ class "session-heading" ]
                         [ span [ class "session-name" ] [ text "pi-webchat" ] ]
-            ]
+             ]
+                ++ viewHamburgerBadge model
+            )
+        , phoneSessionPill model
         , case currentMeta model of
             Just meta ->
                 viewSessionMeta meta
@@ -1367,6 +1403,78 @@ viewHeader model =
                 text ""
         , nav [ class "header-actions" ] (headerButtons model)
         ]
+
+
+phoneSessionPill : Model -> Html Msg
+phoneSessionPill model =
+    case currentMeta model of
+        Just meta ->
+            div [ class "phone-session-pill glass-island" ]
+            (case meta.parentId of
+                Just parentId ->
+                    [ button
+                        [ class "phone-parent-back"
+                        , attribute "type" "button"
+                        , onClick (SelectSession parentId)
+                        , attribute "aria-label" "Back to parent session"
+                        , title "Back to parent session"
+                        ]
+                        [ text "←" ]
+                    , span [ class "phone-session-name" ] [ text (sessionName meta) ]
+                    , phoneStatus model meta
+                    ]
+
+                Nothing ->
+                    [ span [ class "phone-session-name" ] [ text (sessionName meta) ]
+                    , phoneStatus model meta
+                    ]
+            )
+
+        Nothing ->
+            div [ class "phone-session-pill glass-island" ]
+                [ span [ class "phone-session-name" ] [ text "pi-webchat" ] ]
+
+
+{-| A pending approval outranks the run status and leads to its card.
+-}
+phoneStatus : Model -> SessionMeta -> Html Msg
+phoneStatus model meta =
+    case Approvals.firstPendingIn model.approvals meta.id of
+        Just cardId ->
+            button
+                [ class "phone-approval"
+                , attribute "type" "button"
+                , onClick (JumpTo cardId)
+                , attribute "aria-label" "Go to the pending approval"
+                ]
+                [ span [ class "phone-status-glyph", attribute "aria-hidden" "true" ] [ text "◆" ]
+                , text "approval"
+                ]
+
+        Nothing ->
+            span [ class ("phone-status status-" ++ statusClass meta.status), title (statusLabel meta.status) ]
+                [ span [ class "phone-status-glyph", attribute "aria-hidden" "true" ] [ text (statusGlyph meta.status) ]
+                , span [ class "phone-status-label" ] [ text (statusLabel meta.status) ]
+                ]
+
+
+statusGlyph : SessionStatus -> String
+statusGlyph status =
+    case status of
+        Idle ->
+            "○"
+
+        Running ->
+            "●"
+
+        WaitingUi ->
+            "◆"
+
+        Offline ->
+            "×"
+
+        Ended ->
+            "■"
 
 
 viewBreadcrumb : Model -> Html Msg
@@ -1477,9 +1585,10 @@ headerButtons model =
                 , if capabilities.newSession then
                     Just
                         (button
-                            [ class "button"
+                            [ class "button header-new glass-island"
                             , attribute "type" "button"
                             , onClick (ComposerMsg Composer.New)
+                            , attribute "aria-label" "New session"
                             ]
                             [ text "New" ]
                         )
@@ -1545,6 +1654,21 @@ headerButtons model =
            )
 
 
+viewHamburgerBadge : Model -> List (Html Msg)
+viewHamburgerBadge model =
+    let
+        others =
+            Approvals.pendingSessions model.approvals
+                |> List.filter (\sessionId -> Just sessionId /= Maybe.map Session.id model.current)
+                |> List.length
+    in
+    if others > 0 then
+        [ span [ class "hamburger-approval-badge", title "Key approvals pending in other sessions" ] [ text (String.fromInt others) ] ]
+
+    else
+        []
+
+
 viewElsewhereBadge : Model -> List (Html Msg)
 viewElsewhereBadge model =
     let
@@ -1579,13 +1703,27 @@ viewDrawer model =
           else
             text ""
         , aside
-            [ classList [ ( "session-drawer", True ), ( "open", model.drawerOpen ) ], id "sessions-drawer" ]
+            ([ classList [ ( "session-drawer", True ), ( "open", model.drawerOpen ) ]
+             , id "sessions-drawer"
+             , attribute "role" "dialog"
+             , attribute "aria-modal" "true"
+             , attribute "aria-label" "Sessions"
+             , attribute "aria-hidden" (boolAttribute (not model.drawerOpen))
+             ]
+                ++ (if model.drawerOpen then
+                        []
+
+                    else
+                        [ attribute "inert" "" ]
+                   )
+            )
             [ div [ class "drawer-header" ]
                 [ span [ class "drawer-title" ] [ text "Sessions" ]
                 , button
-                    [ class "button"
+                    [ class "button drawer-close"
                     , attribute "type" "button"
                     , onClick ToggleDrawer
+                    , attribute "aria-label" "Close sessions menu"
                     ]
                     [ text "Close" ]
                 ]
@@ -1596,7 +1734,105 @@ viewDrawer model =
 
               else
                 text ""
+            , viewDrawerPhone model
             ]
+        ]
+
+
+viewDrawerPhone : Model -> Html Msg
+viewDrawerPhone model =
+    div [ class "drawer-phone-only" ]
+        [ nav [ class "drawer-actions", attribute "aria-label" "Session actions" ] (drawerActions model)
+        , case model.current of
+            Just session ->
+                let
+                    meta =
+                        Session.meta session
+                in
+                div [ class "drawer-session-details" ]
+                    [ h2 [ class "drawer-section-title" ] [ text "Session details" ]
+                    , detailRow "Working directory" (Maybe.withDefault "Not available" meta.cwd)
+                    , Html.map ComposerMsg
+                        (div [ class "drawer-session-settings" ]
+                            (Composer.sessionSettings (composerConfig model session))
+                        )
+                    , detailRow "Tokens"
+                        ("Input "
+                            ++ String.fromInt meta.usage.input
+                            ++ " · Output "
+                            ++ String.fromInt meta.usage.output
+                        )
+                    , detailRow "Cost" ("$" ++ formatCost meta.usage.cost)
+                    , detailRow "Context" (contextLabel meta.contextPercent)
+                    ]
+
+            Nothing ->
+                text ""
+        ]
+
+
+drawerActions : Model -> List (Html Msg)
+drawerActions model =
+    let
+        capabilities =
+            currentMeta model
+                |> Maybe.map effectiveCapabilities
+                |> Maybe.withDefault noCapabilities
+    in
+    [ button
+        [ class "button drawer-action"
+        , attribute "type" "button"
+        , onClick (TasksMsg Tasks.ToggleDrawer)
+        , attribute "aria-expanded" (boolAttribute (Tasks.isOpen model.taskDrawer))
+        , attribute "aria-controls" "tasks-drawer"
+        ]
+        [ text (taskButtonLabel model) ]
+    , button
+        [ class "button drawer-action"
+        , attribute "type" "button"
+        , onClick ToggleThinking
+        , attribute "aria-pressed" (boolAttribute model.thinkingExpanded)
+        ]
+        [ text (if model.thinkingExpanded then "Hide thinking" else "Show thinking") ]
+    , button
+        [ class "button drawer-action"
+        , attribute "type" "button"
+        , onClick ToggleTools
+        , attribute "aria-pressed" (boolAttribute model.toolsExpanded)
+        ]
+        [ text (if model.toolsExpanded then "Hide tool output" else "Show tool output") ]
+    ]
+        ++ (if capabilities.compact then
+                [ button
+                    [ class "button drawer-action"
+                    , attribute "type" "button"
+                    , onClick (ComposerMsg Composer.Compact)
+                    ]
+                    [ text "Compact" ]
+                ]
+
+            else
+                []
+           )
+        ++ (if Auth.canSignOut model.auth then
+                [ button
+                    [ class "button drawer-action drawer-sign-out"
+                    , attribute "type" "button"
+                    , onClick SignOut
+                    ]
+                    [ text "Sign out" ]
+                ]
+
+            else
+                []
+           )
+
+
+detailRow : String -> String -> Html Msg
+detailRow label value =
+    div [ class "drawer-detail-row" ]
+        [ span [ class "drawer-detail-label" ] [ text label ]
+        , span [ class "drawer-detail-value" ] [ text value ]
         ]
 
 
@@ -1872,26 +2108,29 @@ viewComposer : Model -> Html Msg
 viewComposer model =
     case model.current of
         Just session ->
-            let
-                meta =
-                    Session.meta session
-            in
             Html.map ComposerMsg
-                (Composer.view
-                    { composer = model.composer
-                    , status = meta.status
-                    , models = meta.models
-                    , model = meta.model
-                    , thinkingLevels = meta.thinkingLevels
-                    , thinkingLevel = meta.thinkingLevel
-                    , capabilities = effectiveCapabilities meta
-                    , queue = Session.queue session
-                    }
-                )
+                (Composer.view (composerConfig model session))
 
         Nothing ->
             div [ class "composer composer-disabled" ]
                 [ div [ class "composer-inner" ] [ text "Select a session to compose a prompt." ] ]
+
+
+composerConfig : Model -> Session.Session -> Composer.Config
+composerConfig model session =
+    let
+        meta =
+            Session.meta session
+    in
+    { composer = model.composer
+    , status = meta.status
+    , models = meta.models
+    , model = meta.model
+    , thinkingLevels = meta.thinkingLevels
+    , thinkingLevel = meta.thinkingLevel
+    , capabilities = effectiveCapabilities meta
+    , queue = Session.queue session
+    }
 
 
 sessionName : SessionMeta -> String
