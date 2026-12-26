@@ -18,7 +18,7 @@ case $state in
       out=$(pp __complete hosts 2>/dev/null) || return 0
       items=("${(@f)out}")
       [[ -n $out ]] || items=()
-      (( $#items )) && _wanted hosts expl 'Rex host' compadd -a items
+      (( $#items )) && _wanted hosts expl 'Rex host' compadd -S ':' -a items
       return 0
     fi
 
@@ -58,7 +58,7 @@ case $state in
     out=$(pp __complete remote-dirs "$user" "$host" "$remote" 2>/dev/null) || return 0
     items=("${(@f)out}")
     [[ -n $out ]] || items=()
-    (( $#items )) && _wanted remote-directories expl 'remote directory' compadd -a items
+    (( $#items )) && _wanted remote-directories expl 'remote directory' compadd -S '' -a items
     ;;
 
   destination)

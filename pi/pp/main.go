@@ -24,13 +24,10 @@ type source struct {
 
 func parseSource(value string) (source, error) {
 	var s source
+	pathSeparator := strings.Index(value, ":")
 	branchSeparator := strings.LastIndex(value, ":")
-	if branchSeparator <= 0 || branchSeparator == len(value)-1 {
-		return s, fmt.Errorf("SOURCE must be [USER@]HOST:REMOTE_PATH:BRANCH")
-	}
-	pathSeparator := strings.Index(value[:branchSeparator], ":")
-	if pathSeparator <= 0 {
-		return s, fmt.Errorf("SOURCE must be [USER@]HOST:REMOTE_PATH:BRANCH")
+	if pathSeparator <= 0 || branchSeparator == len(value)-1 {
+		return s, fmt.Errorf("SOURCE must be [USER@]HOST:REMOTE_PATH[:BRANCH]")
 	}
 	address := value[:pathSeparator]
 	at := strings.LastIndex(address, "@")
@@ -42,11 +39,14 @@ func parseSource(value string) (source, error) {
 		address = address[at+1:]
 	}
 	s.Host = address
-	s.Path = value[pathSeparator+1 : branchSeparator]
-	s.Branch = value[branchSeparator+1:]
+	s.Path = value[pathSeparator+1:]
+	if branchSeparator > pathSeparator {
+		s.Path = value[pathSeparator+1 : branchSeparator]
+		s.Branch = value[branchSeparator+1:]
+	}
 	s.raw = value
-	if s.Host == "" || s.Path == "" || s.Branch == "" || hasControl(value) {
-		return s, fmt.Errorf("SOURCE must be [USER@]HOST:REMOTE_PATH:BRANCH")
+	if s.Host == "" || s.Path == "" || hasControl(value) {
+		return s, fmt.Errorf("SOURCE must be [USER@]HOST:REMOTE_PATH[:BRANCH]")
 	}
 	return s, nil
 }

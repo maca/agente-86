@@ -126,11 +126,7 @@ func mergeSessionStore(sourceStaging, sourceDirectory, staging string, origins m
 }
 
 func copyRemoteTree(r remote, source, destination string) error {
-	args := []string{"-a", "--protect-args"}
-	if !r.local() {
-		args = append(args, "-e", "ssh")
-	}
-	args = append(args, r.rsyncSource(source), destination+string(filepath.Separator))
+	args := rsyncArguments(r, source, destination, "-a")
 	cmd := exec.Command("rsync", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

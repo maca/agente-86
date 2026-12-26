@@ -27,15 +27,15 @@ func handoff(args []string, stderr io.Writer) (worktree string, resultErr error)
 	if err != nil {
 		return "", err
 	}
+	location, err := resolveSource(r, &s, remoteHome)
+	if err != nil {
+		return "", err
+	}
 	var rawDestination *string
 	if len(args) == 2 {
 		rawDestination = &args[1]
 	}
 	d, err := resolveDestination(s, rawDestination, remoteHome, localHome)
-	if err != nil {
-		return "", err
-	}
-	location, err := resolveSource(r, s, remoteHome)
 	if err != nil {
 		return "", err
 	}
@@ -238,11 +238,7 @@ func localOutput(name string, args ...string) ([]byte, error) {
 }
 
 func transferFiles(r remote, sourceWorktree, destinationWorktree string, input []byte) error {
-	args := []string{"-a", "--from0", "--files-from=-", "--protect-args"}
-	if !r.local() {
-		args = append(args, "-e", "ssh")
-	}
-	args = append(args, r.rsyncSource(sourceWorktree), destinationWorktree+string(filepath.Separator))
+	args := rsyncArguments(r, sourceWorktree, destinationWorktree, "-a", "--from0", "--files-from=-")
 	cmd := exec.Command("rsync", args...)
 	cmd.Stdin = bytes.NewReader(input)
 	var stderr bytes.Buffer

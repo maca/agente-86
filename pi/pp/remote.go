@@ -118,7 +118,15 @@ func (r remote) rsyncSource(directory string) string {
 	if r.local() {
 		return directory + "/"
 	}
-	return r.target() + ":" + directory + "/"
+	return r.target() + ":" + shellQuote(directory+"/")
+}
+
+func rsyncArguments(r remote, source, destination string, options ...string) []string {
+	args := append([]string{}, options...)
+	if !r.local() {
+		args = append(args, "-e", "ssh")
+	}
+	return append(args, r.rsyncSource(source), destination+string(filepath.Separator))
 }
 
 type sourceLocation struct {
@@ -126,7 +134,7 @@ type sourceLocation struct {
 	Worktree   string
 }
 
-func resolveSource(r remote, s source, home string) (sourceLocation, error) {
+func resolveSource(r remote, s *source, home string) (sourceLocation, error) {
 	repository := expandRemotePath(s.Path, home)
 	out, err := r.output("git", "-C", repository, "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -141,17 +149,29 @@ func resolveSource(r remote, s source, home string) (sourceLocation, error) {
 	if err != nil {
 		return location, fmt.Errorf("list source worktrees: %w", err)
 	}
-	want := "refs/heads/" + s.Branch
-	var current string
-	for _, line := range strings.Split(string(out), "\n") {
-		switch {
-		case strings.HasPrefix(line, "worktree "):
-			current = strings.TrimPrefix(line, "worktree ")
-		case line == "branch "+want && current != "":
-			location.Worktree = current
-			return location, nil
-		case line == "":
-			current = ""
+	records := strings.Split(string(out), "\n\n")
+	if s.Branch == "" {
+		for _, line := range strings.Split(records[0], "\n") {
+			if strings.HasPrefix(line, "branch refs/heads/") {
+				s.Branch = strings.TrimPrefix(line, "branch refs/heads/")
+				break
+			}
+		}
+		if s.Branch == "" {
+			return location, fmt.Errorf("source repository %s has no branch checked out in its main worktree; pass SOURCE with :BRANCH", root)
+		}
+	}
+	want := "branch refs/heads/" + s.Branch
+	for _, record := range records {
+		var current string
+		for _, line := range strings.Split(record, "\n") {
+			switch {
+			case strings.HasPrefix(line, "worktree "):
+				current = strings.TrimPrefix(line, "worktree ")
+			case line == want && current != "":
+				location.Worktree = current
+				return location, nil
+			}
 		}
 	}
 	return sourceLocation{}, fmt.Errorf("source branch %q is not checked out in any worktree of %s; check it out first, for example: git -C %s worktree add WORKTREE_PATH %s", s.Branch, root, shellQuote(root), shellQuote(s.Branch))

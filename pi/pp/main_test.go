@@ -28,10 +28,18 @@ func TestParseSource(t *testing.T) {
 	if err != nil || s.Path != "/tmp/a:b" || s.Branch != "main" {
 		t.Fatalf("colon in path was not preserved: %#v, %v", s, err)
 	}
-	for _, value := range []string{"", "host:repo", "host::main", ":repo:main", "host:repo:", "@host:repo:main", "user@:repo:main", "host:repo:bad\nbranch"} {
+	s, err = parseSource("air:/Users/maca/Code/elm-automerge")
+	want = source{Host: "air", Path: "/Users/maca/Code/elm-automerge", raw: "air:/Users/maca/Code/elm-automerge"}
+	if err != nil || !reflect.DeepEqual(s, want) {
+		t.Fatalf("omitted branch = %#v, %v; want %#v", s, err, want)
+	}
+	for _, value := range []string{"", "host::main", ":repo:main", "host:repo:", "@host:repo:main", "user@:repo:main", "host:repo:bad\nbranch"} {
 		if _, err := parseSource(value); err == nil {
 			t.Errorf("parseSource(%q) succeeded", value)
 		}
+	}
+	if _, err := parseSource("host:repo:"); err == nil || !strings.Contains(err.Error(), "REMOTE_PATH[:BRANCH]") {
+		t.Fatalf("source syntax error does not show optional branch: %v", err)
 	}
 }
 
@@ -102,6 +110,38 @@ func TestShellQuote(t *testing.T) {
 	quoted := shellQuote(input)
 	if quoted != `'/tmp/a'\''b && echo nope'` {
 		t.Fatalf("unexpected quote %s", quoted)
+	}
+}
+
+func TestRemoteRsyncArguments(t *testing.T) {
+	r := remote{User: "alice", Host: "air"}
+	source := "/tmp/a'b $HOME;$(touch should-not-exist)"
+	wantSource := `alice@air:'/tmp/a'\''b $HOME;$(touch should-not-exist)/'`
+	for _, test := range []struct {
+		name    string
+		options []string
+	}{
+		{name: "untracked files", options: []string{"-a", "--from0", "--files-from=-"}},
+		{name: "sessions", options: []string{"-a"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			args := rsyncArguments(r, source, "/tmp/local destination", test.options...)
+			want := append(append([]string{}, test.options...), "-e", "ssh", wantSource, "/tmp/local destination/")
+			if !reflect.DeepEqual(args, want) {
+				t.Fatalf("rsync arguments = %q, want %q", args, want)
+			}
+			for _, arg := range args {
+				if arg == "--protect-args" {
+					t.Fatalf("openrsync rejects --protect-args: %q", args)
+				}
+			}
+		})
+	}
+
+	local := rsyncArguments(remote{Host: "local"}, source, "/tmp/local destination", "-a")
+	wantLocal := []string{"-a", source + "/", "/tmp/local destination/"}
+	if !reflect.DeepEqual(local, wantLocal) {
+		t.Fatalf("local rsync arguments changed: %q, want %q", local, wantLocal)
 	}
 }
 

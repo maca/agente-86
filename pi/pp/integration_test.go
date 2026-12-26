@@ -98,6 +98,42 @@ func TestDefaultBranchHierarchyAndFlatWorktree(t *testing.T) {
 	}
 }
 
+func TestHandoffDefaultsToMainWorktreeBranch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repository := newSourceRepository(t, home)
+	gitTest(t, repository, "checkout", "main")
+	linked := filepath.Join(home, "linked-nondefault")
+	gitTest(t, repository, "worktree", "add", linked, "feature")
+	writeTestFile(t, filepath.Join(repository, "text.txt"), []byte("main worktree change\n"))
+	writeTestFile(t, filepath.Join(repository, "main-only.txt"), []byte("main untracked\n"))
+	writeTestFile(t, filepath.Join(linked, "text.txt"), []byte("linked nondefault change\n"))
+	writeTestFile(t, filepath.Join(linked, "linked-only.txt"), []byte("linked untracked\n"))
+	destination := filepath.Join(home, "destination")
+
+	code, stdout, stderr := runPP(t, "local:"+linked, destination)
+	if code != 0 {
+		t.Fatalf("pp with omitted branch failed: %s", stderr)
+	}
+	worktree := filepath.Join(destination, "worktrees", "local-main")
+	if stdout != "cd "+shellQuote(worktree)+" && pi --continue\n" {
+		t.Fatalf("unexpected stdout: %q", stdout)
+	}
+	if got := gitTest(t, worktree, "symbolic-ref", "--short", "HEAD"); got != "local/main" {
+		t.Fatalf("destination branch = %q, want local/main", got)
+	}
+	data, err := os.ReadFile(filepath.Join(worktree, "text.txt"))
+	if err != nil || string(data) != "main worktree change\n" {
+		t.Fatalf("default did not use the main worktree: %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(worktree, "main-only.txt")); err != nil {
+		t.Fatalf("main worktree untracked file missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(worktree, "linked-only.txt")); !os.IsNotExist(err) {
+		t.Fatalf("linked nondefault worktree file leaked into default handoff: %v", err)
+	}
+}
+
 func TestHandoffUsesLinkedSourceWorktree(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
