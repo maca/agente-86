@@ -116,7 +116,6 @@ func TestShellQuote(t *testing.T) {
 func TestRemoteRsyncArguments(t *testing.T) {
 	r := remote{User: "alice", Host: "air"}
 	source := "/tmp/a'b $HOME;$(touch should-not-exist)"
-	wantSource := `alice@air:'/tmp/a'\''b $HOME;$(touch should-not-exist)/'`
 	for _, test := range []struct {
 		name    string
 		options []string
@@ -126,13 +125,13 @@ func TestRemoteRsyncArguments(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			args := rsyncArguments(r, source, "/tmp/local destination", test.options...)
-			want := append(append([]string{}, test.options...), "-e", "ssh", wantSource, "/tmp/local destination/")
+			want := append(append([]string{}, test.options...), "-e", "ssh", "--rsync-path", remoteRsyncPath(source), "alice@air:.", "/tmp/local destination/")
 			if !reflect.DeepEqual(args, want) {
 				t.Fatalf("rsync arguments = %q, want %q", args, want)
 			}
 			for _, arg := range args {
-				if arg == "--protect-args" {
-					t.Fatalf("openrsync rejects --protect-args: %q", args)
+				if arg == "--protect-args" || strings.Contains(arg, "air:'/") {
+					t.Fatalf("openrsync-incompatible remote argument: %q", args)
 				}
 			}
 		})

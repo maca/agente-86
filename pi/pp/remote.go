@@ -118,13 +118,24 @@ func (r remote) rsyncSource(directory string) string {
 	if r.local() {
 		return directory + "/"
 	}
-	return r.target() + ":" + shellQuote(directory+"/")
+	return r.target() + ":."
+}
+
+// openrsync strips shell quotes from --rsync-path; encoded bytes remain inert.
+func remoteRsyncPath(directory string) string {
+	var command strings.Builder
+	command.WriteString("IFS=;set -f;cd $(printf ")
+	for _, b := range []byte(directory) {
+		fmt.Fprintf(&command, `\\%03o`, b)
+	}
+	command.WriteString(") && exec rsync")
+	return command.String()
 }
 
 func rsyncArguments(r remote, source, destination string, options ...string) []string {
 	args := append([]string{}, options...)
 	if !r.local() {
-		args = append(args, "-e", "ssh")
+		args = append(args, "-e", "ssh", "--rsync-path", remoteRsyncPath(source))
 	}
 	return append(args, r.rsyncSource(source), destination+string(filepath.Separator))
 }

@@ -330,6 +330,89 @@ func TestHandoffWorktreeAddFailureCleansBranch(t *testing.T) {
 	}
 }
 
+func TestRemoteRsyncTransfers(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ssh := filepath.Join(bin, "ssh")
+	writeTestFile(t, ssh, []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$PP_RSYNC_TEST_LOG"
+shift
+exec /bin/sh -c "$*"
+`))
+	if err := os.Chmod(ssh, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(root, "ssh.log")
+	marker := filepath.Join(root, "injected")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PP_RSYNC_TEST_LOG", log)
+	t.Setenv("PP_RSYNC_INJECTION_MARKER", marker)
+
+	for _, test := range []struct {
+		name      string
+		directory string
+	}{
+		{name: "simple", directory: "simple"},
+		{name: "spaces", directory: "space name"},
+		{name: "single quote", directory: "single'quote"},
+		{name: "shell metacharacters", directory: "metachar;$HOME;$(touch${IFS}$PP_RSYNC_INJECTION_MARKER);\"*?[x]\\"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := filepath.Join(root, test.directory)
+			writeTestFile(t, filepath.Join(source, "nested", "file name.txt"), []byte("payload\n"))
+			writeTestFile(t, filepath.Join(source, "unlisted.txt"), []byte("whole tree\n"))
+			for _, mode := range []string{"untracked", "sessions"} {
+				t.Run(mode, func(t *testing.T) {
+					destination := filepath.Join(root, "destination", test.name, mode)
+					if err := os.MkdirAll(destination, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(log, nil, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					r := remote{Host: "shim"}
+					var err error
+					if mode == "untracked" {
+						err = transferFiles(r, source, destination, []byte("nested/file name.txt\x00"))
+					} else {
+						err = copyRemoteTree(r, source, destination)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := os.ReadFile(filepath.Join(destination, "nested", "file name.txt"))
+					if err != nil || string(data) != "payload\n" {
+						t.Fatalf("transferred payload = %q, %v", data, err)
+					}
+					_, unlistedErr := os.Stat(filepath.Join(destination, "unlisted.txt"))
+					if mode == "untracked" && !os.IsNotExist(unlistedErr) {
+						t.Fatalf("unlisted file was transferred: %v", unlistedErr)
+					}
+					if mode == "sessions" && unlistedErr != nil {
+						t.Fatalf("whole-tree file was not transferred: %v", unlistedErr)
+					}
+					if pathExists(marker) {
+						t.Fatal("source directory caused shell injection")
+					}
+					commands, err := os.ReadFile(log)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !strings.Contains(string(commands), "cd $(printf ") || !strings.Contains(string(commands), "&& exec rsync") {
+						t.Fatalf("remote rsync did not start in the source directory: %s", commands)
+					}
+					if strings.Contains(string(commands), source) || strings.Contains(string(commands), ":'/") {
+						t.Fatalf("remote command used the legacy quoted source: %s", commands)
+					}
+				})
+			}
+		})
+	}
+}
+
 func commitTestBase(t *testing.T, repository string) {
 	t.Helper()
 	writeTestFile(t, filepath.Join(repository, "base.txt"), []byte("base\n"))
