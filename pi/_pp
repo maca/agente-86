@@ -1,0 +1,78 @@
+#compdef pp
+
+local state word host_part user host remote repository local_path keep out cached_at
+local -a items expl
+
+_arguments -S \
+  '1:source:->source' \
+  '2:destination:->destination' && return
+
+case $state in
+  source)
+    word=$PREFIX
+    if [[ $word != *:* ]]; then
+      if [[ $word == *@* ]]; then
+        keep="${word%@*}@"
+        compset -P "${(b)keep}"
+      fi
+      out=$(pp __complete hosts 2>/dev/null) || return 0
+      items=("${(@f)out}")
+      [[ -n $out ]] || items=()
+      (( $#items )) && _wanted hosts expl 'Rex host' compadd -a items
+      return 0
+    fi
+
+    host_part=${word%%:*}
+    remote=${word#*:}
+    if [[ $host_part == *@* ]]; then
+      user=${host_part%@*}
+      host=${host_part##*@}
+    else
+      user=
+      host=$host_part
+    fi
+
+    if [[ $remote == *:* ]]; then
+      repository=${remote%:*}
+      keep="${word%:*}:"
+      compset -P "${(b)keep}"
+
+      typeset -gA _pp_branch_cache _pp_branch_cache_at
+      local cache_key="${(q)user}:${(q)host}:${(q)repository}"
+      cached_at=${_pp_branch_cache_at[$cache_key]-0}
+      if [[ -n ${_pp_branch_cache_at[$cache_key]-} ]] && (( SECONDS - cached_at < 10 )); then
+        out=${_pp_branch_cache[$cache_key]}
+      else
+        out=$(pp __complete branches "$user" "$host" "$repository" 2>/dev/null) || return 0
+        _pp_branch_cache[$cache_key]=$out
+        _pp_branch_cache_at[$cache_key]=$SECONDS
+      fi
+      items=("${(@f)out}")
+      [[ -n $out ]] || items=()
+      (( $#items )) && _wanted branches expl 'remote branch' compadd -a items
+      return 0
+    fi
+
+    keep="$host_part:"
+    compset -P "${(b)keep}"
+    out=$(pp __complete remote-dirs "$user" "$host" "$remote" 2>/dev/null) || return 0
+    items=("${(@f)out}")
+    [[ -n $out ]] || items=()
+    (( $#items )) && _wanted remote-directories expl 'remote directory' compadd -a items
+    ;;
+
+  destination)
+    word=$PREFIX
+    if [[ $word == *:* ]]; then
+      local_path=${word%:*}
+      keep="${word%:*}:"
+      compset -P "${(b)keep}"
+      out=$(pp __complete destination-names "${words[CURRENT-1]}" "$local_path" 2>/dev/null) || return 0
+      items=("${(@f)out}")
+      [[ -n $out ]] || items=()
+      (( $#items )) && _wanted destination-names expl 'destination name' compadd -a items
+    else
+      _directories
+    fi
+    ;;
+esac

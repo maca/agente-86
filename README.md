@@ -13,7 +13,7 @@ module file where it supplies one):
 - `browser/` — headless browser, chrome-ctl, CDP MCP, agent-browser,
   visible-browser, chrome-headless skill generator
 - `harness/` — pi/claude/kimi harnesses, split-pane tools, extension bundle
-- `pi/` — pi coding agent package, extension check, pi-move, generic extensions
+- `pi/` — pi coding agent package, extension check, pp session handoff, generic extensions
 - `pi-ls/` — the language server (Rust)
 - `skills/` — agent skill staging and generic skills
 - `pi-webchat/` — the web UI (`backend/`, `frontend/`, Elm tests, docs, darwin module)
