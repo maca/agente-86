@@ -214,14 +214,15 @@ in
       }
     ] ++ lib.concatMap instanceAssertions instanceNames;
 
-    launchd.user.agents = lib.genAttrs instanceNames (name:
+    launchd.user.agents = lib.listToAttrs (map (name:
       let
         inst = cfg.instances.${name};
         daemon = daemonFor name;
         log = "${stateDirectory}/${name}/logs/daemon.log";
       in
       {
-        serviceConfig = {
+        name = "pi-durable-webchat-${name}";
+        value.serviceConfig = {
           ProgramArguments = [ "${daemon}/bin/pi-durable-webchat-daemon-${name}" ];
           EnvironmentVariables = inst.environment // { HOME = home; };
           RunAtLoad = true;
@@ -230,7 +231,7 @@ in
           StandardOutPath = log;
           StandardErrorPath = log;
         };
-      });
+      }) instanceNames);
 
     system.activationScripts.postActivation.text = lib.concatMapStrings (name:
       let
