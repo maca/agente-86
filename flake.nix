@@ -17,6 +17,7 @@
       harness = import ./harness;
       pi = import ./pi;
       webchat = import ./pi-webchat;
+      durableWebchat = import ./pi-durable-webchat;
 
       pkg = path: { pkgs, ... }@args:
         pkgs.callPackage path (builtins.removeAttrs args [ "pkgs" ]);
@@ -73,6 +74,7 @@
 
       darwinModules = {
         pi-webchat = webchat.darwinModule;
+        pi-durable-webchat = durableWebchat.darwinModule;
         default = self.darwinModules.pi-webchat;
       };
 
