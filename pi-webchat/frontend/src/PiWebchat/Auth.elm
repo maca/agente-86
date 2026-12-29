@@ -1,7 +1,7 @@
 module PiWebchat.Auth exposing
     ( Auth, Msg(..)
     , init, update, streamOpened, required
-    , token, headers, isSignedOut, canSignOut
+    , token, headers, isSignedIn, isSignedOut, canSignOut
     , view, logoutRequest
     )
 
@@ -15,7 +15,7 @@ daemon serves everyone, and the stream opening is what says so.
 
 # Read
 
-@docs token, headers, isSignedOut, canSignOut
+@docs token, headers, isSignedIn, isSignedOut, canSignOut
 
 # Effects
 
@@ -141,6 +141,18 @@ headers auth =
 
         Nothing ->
             []
+
+
+{-| Whether the page has a usable session, with or without a token.
+-}
+isSignedIn : Auth -> Bool
+isSignedIn auth =
+    case auth of
+        SignedIn _ ->
+            True
+
+        _ ->
+            False
 
 
 {-| The login form replaces the application.

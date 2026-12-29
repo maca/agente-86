@@ -30,6 +30,9 @@ export interface SessionCapabilities {
   newSession: boolean;
   model: boolean;
   thinking: boolean;
+  research?: boolean;
+  rename?: boolean;
+  delete?: boolean;
 }
 
 export const allCapabilities: SessionCapabilities = {
@@ -89,6 +92,7 @@ export interface SessionMeta {
   status?: SessionStatus;
   controllable?: boolean;
   capabilities?: SessionCapabilities;
+  research?: boolean;
   usage?: Usage;
   contextPercent?: number;
   compacting?: boolean;
@@ -314,6 +318,8 @@ export function normalizeCapabilities(value: unknown): SessionCapabilities {
   const input = value as Record<string, unknown>;
   const flag = (key: keyof SessionCapabilities): boolean =>
     typeof input[key] === "boolean" ? input[key] as boolean : true;
+  const optional = (key: "research" | "rename" | "delete"): Partial<SessionCapabilities> =>
+    typeof input[key] === "boolean" ? { [key]: input[key] as boolean } : {};
   return {
     prompt: flag("prompt"),
     steer: flag("steer"),
@@ -323,6 +329,9 @@ export function normalizeCapabilities(value: unknown): SessionCapabilities {
     newSession: flag("newSession"),
     model: flag("model"),
     thinking: flag("thinking"),
+    ...optional("research"),
+    ...optional("rename"),
+    ...optional("delete"),
   };
 }
 
@@ -352,7 +361,7 @@ export function normalizeSessionMeta(value: unknown): SessionMeta {
     : "offline";
   const parentId = input.parentId;
   const depth = finiteNumber(input.depth);
-  return {
+  const meta: SessionMeta = {
     ...input,
     id,
     name: typeof input.name === "string" ? input.name : undefined,
@@ -383,6 +392,9 @@ export function normalizeSessionMeta(value: unknown): SessionMeta {
     completedAt: finiteNumber(input.completedAt),
     updatedAt: finiteNumber(input.updatedAt) ?? 0,
   };
+  if (typeof input.research === "boolean") meta.research = input.research;
+  else delete meta.research;
+  return meta;
 }
 
 export const decodeSessionMeta = normalizeSessionMeta;

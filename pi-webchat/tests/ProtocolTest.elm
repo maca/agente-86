@@ -12,6 +12,7 @@ suite =
     describe "Protocol"
         [ describe "server events" serverEventTests
         , describe "snapshots and metadata" snapshotTests
+        , describe "durable responses" durableTests
         , describe "commands" commandTests
         ]
 
@@ -268,6 +269,45 @@ snapshotTests =
     ]
 
 
+durableTests : List Test
+durableTests =
+    [ test "marks only a JSON durable=true reply as durable" <| \_ ->
+        [ Protocol.decodeDurable """{"durable":true,"name":"documents"}"""
+        , Protocol.decodeDurable """{"durable":false}"""
+        , Protocol.decodeDurable """{"durable":"true"}"""
+        , Protocol.decodeDurable "<!doctype html>"
+        , Protocol.decodeDurable ""
+        , Protocol.decodeDurable "404 Not Found"
+        ]
+            |> Expect.equal [ True, False, False, False, False, False ]
+    , test "decodes optional research metadata and durable capabilities when present" <| \_ ->
+        let
+            defaults =
+                Protocol.defaultCapabilities
+
+            durableCapabilities =
+                { defaults
+                    | research = True
+                    , rename = True
+                    , delete = True
+                }
+        in
+        Decode.decodeString Protocol.decodeSessionMeta
+            """{"id":"s1","research":true,"capabilities":{"research":true,"rename":true,"delete":true}}"""
+            |> Expect.equal
+                (Ok
+                    { baseMeta
+                        | research = Just True
+                        , capabilities = durableCapabilities
+                    }
+                )
+    , test "keeps durable metadata and capabilities off when absent" <| \_ ->
+        Decode.decodeString Protocol.decodeSessionMeta
+            """{"id":"s1","capabilities":{"prompt":true,"steer":true,"followUp":true,"abort":true,"compact":true,"newSession":true,"model":true,"thinking":true}}"""
+            |> Expect.equal (Ok (meta "s1"))
+    ]
+
+
 commandTests : List Test
 commandTests =
     [ test "encodes prompt with mode" <| \_ ->
@@ -333,6 +373,7 @@ meta sessionId =
     , models = []
     , thinkingLevel = Nothing
     , thinkingLevels = []
+    , research = Nothing
     , status = Protocol.Offline
     , controllable = True
     , capabilities = Protocol.defaultCapabilities

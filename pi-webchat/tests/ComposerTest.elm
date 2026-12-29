@@ -15,6 +15,7 @@ suite =
     describe "Composer"
         [ describe "running controls" runningTests
         , describe "idle and read-only states" stateTests
+        , describe "research toggle" researchTests
         , describe "phone presentation" phoneTests
         ]
 
@@ -105,6 +106,9 @@ stateTests =
                 , newSession = False
                 , model = False
                 , thinking = False
+                , research = False
+                , rename = False
+                , delete = False
                 }
             base =
                 runningConfig "ignored"
@@ -125,6 +129,62 @@ stateTests =
                 , \query -> query |> Query.hasNot [ Selector.class "composer-abort" ]
                 , \query -> query |> Query.hasNot [ Selector.class "composer-clear" ]
                 ]
+    ]
+
+
+researchTests : List Test
+researchTests =
+    [ test "research toggle shows the server value and emits the next value" <| \_ ->
+        let
+            base =
+                runningConfig "hello"
+
+            capabilities =
+                base.capabilities
+
+            enabledCapabilities =
+                { capabilities | research = True }
+
+            off =
+                { base
+                    | capabilities = enabledCapabilities
+                    , research = Just False
+                }
+
+            on =
+                { off | research = Just True }
+        in
+        Expect.all
+            [ \_ ->
+                Composer.view off
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.class "composer-research" ]
+                    |> Expect.all
+                        [ Query.has
+                            [ Selector.attribute (Attr.attribute "aria-label" "Research")
+                            , Selector.attribute (Attr.attribute "aria-pressed" "false")
+                            , Selector.text "Research off"
+                            ]
+                        , Query.hasNot [ Selector.disabled True ]
+                        , \button -> button |> Event.simulate Event.click |> Event.expect (Composer.ResearchToggled True)
+                        ]
+            , \_ ->
+                Composer.view on
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.class "composer-research" ]
+                    |> Expect.all
+                        [ Query.has
+                            [ Selector.attribute (Attr.attribute "aria-pressed" "true")
+                            , Selector.text "Research on"
+                            ]
+                        , \button -> button |> Event.simulate Event.click |> Event.expect (Composer.ResearchToggled False)
+                        ]
+            ]
+            ()
+    , test "hides the research toggle without the capability" <| \_ ->
+        Composer.view (runningConfig "hello")
+            |> Query.fromHtml
+            |> Query.hasNot [ Selector.class "composer-research" ]
     ]
 
 
@@ -180,6 +240,7 @@ runningConfig draft =
     , model = Nothing
     , thinkingLevels = []
     , thinkingLevel = Nothing
+    , research = Nothing
     , capabilities =
         { prompt = True
         , steer = True
@@ -189,6 +250,9 @@ runningConfig draft =
         , newSession = True
         , model = True
         , thinking = True
+        , research = False
+        , rename = False
+        , delete = False
         }
     , queue =
         [ { id = "q-1"

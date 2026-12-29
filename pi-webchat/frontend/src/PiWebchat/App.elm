@@ -17,12 +17,13 @@ module PiWebchat.App exposing
 -}
 
 import Browser.Dom
-import Html exposing (Html, aside, button, div, h2, header, li, main_, nav, span, text, ul)
-import Html.Attributes exposing (attribute, class, classList, disabled, id, style, title)
-import Html.Events exposing (onClick)
+import Html exposing (Html, aside, button, div, h2, header, input, label, li, main_, nav, span, text, ul)
+import Html.Attributes exposing (attribute, class, classList, disabled, for, id, style, title, value)
+import Html.Events exposing (onClick, onInput)
 import Html.Lazy exposing (lazy, lazy5)
 import Http
 import Json.Decode as Decode
+import Json.Encode as Encode
 import Url
 import PiWebchat.Approvals as Approvals
 import PiWebchat.Auth as Auth
@@ -66,6 +67,22 @@ type alias Model =
     , collapsedRoots : List String
     , eventBuffer : List BufferedEvent
     , lastSeq : Int
+    , durable : Bool
+    , durableChecked : Bool
+    , creatingChat : Bool
+    , pendingChat : Maybe String
+    , renaming : Maybe RenameState
+    , confirmDelete : Maybe String
+    , deleting : Maybe String
+    }
+
+
+{-| An open rename editor for one chat.
+-}
+type alias RenameState =
+    { sessionId : String
+    , draft : String
+    , busy : Bool
     }
 
 
@@ -105,6 +122,20 @@ type Msg
     | SnapshotFailed String String
     | CommandSent
     | CommandFailed String
+    | DurableChecked Bool
+    | NewChat
+    | ChatCreated (Result String String)
+    | ChatOpened (Result String ())
+    | ResearchChanged (Result String ())
+    | StartRename String
+    | RenameDraftChanged String
+    | SubmitRename
+    | CancelRename
+    | RenameSaved String (Result String ())
+    | RequestDelete String
+    | CancelDelete
+    | ConfirmDelete String
+    | DeleteFinished String (Result String ())
     | AuthMsg Auth.Msg
     | AuthRequired
     | SessionExpired
@@ -134,12 +165,22 @@ init flags =
             , collapsedRoots = []
             , eventBuffer = []
             , lastSeq = 0
+            , durable = False
+            , durableChecked = False
+            , creatingChat = False
+            , pendingChat = Nothing
+            , renaming = Nothing
+            , confirmDelete = Nothing
+            , deleting = Nothing
             }
 
+        ( ready, durableCmd ) =
+            maybeCheckDurable model
+
         ( selected, cmd ) =
-            ensureSelection model
+            ensureSelection ready
     in
-    ( selected, Cmd.batch [ cmd, Task.perform (ApprovalsMsg << Approvals.SetZone) Time.here ] )
+    ( selected, Cmd.batch [ durableCmd, cmd, Task.perform (ApprovalsMsg << Approvals.SetZone) Time.here ] )
 
 
 {-| Reduce one application message. -}
@@ -187,13 +228,24 @@ update msg model =
             let
                 opened =
                     { model | auth = Auth.streamOpened model.auth }
+
+                ( ready, durableCmd ) =
+                    maybeCheckDurable opened
             in
-            case opened.current of
+            case ready.current of
                 Just session ->
-                    resyncSession (Session.id session) opened
+                    let
+                        ( updated, cmd ) =
+                            resyncSession (Session.id session) ready
+                    in
+                    ( updated, Cmd.batch [ durableCmd, cmd ] )
 
                 Nothing ->
-                    ensureSelection opened
+                    let
+                        ( selected, cmd ) =
+                            ensureSelection ready
+                    in
+                    ( selected, Cmd.batch [ durableCmd, cmd ] )
 
         SelectSession id ->
             selectSession id model
@@ -265,14 +317,172 @@ update msg model =
         CommandFailed err ->
             ( setNotice Protocol.NoticeError err model, Cmd.none )
 
+        DurableChecked durable ->
+            ( { model | durable = durable }, Cmd.none )
+
+        NewChat ->
+            if model.durable && not model.creatingChat then
+                ( { model | creatingChat = True }, createChatRequest model.auth )
+
+            else
+                ( model, Cmd.none )
+
+        ChatCreated result ->
+            case result of
+                Ok id ->
+                    selectPendingChat { model | creatingChat = False, pendingChat = Just id }
+
+                Err err ->
+                    ( setNotice Protocol.NoticeError ("Could not create chat: " ++ err) { model | creatingChat = False }, Cmd.none )
+
+        ChatOpened result ->
+            case result of
+                Ok () ->
+                    ( model, Cmd.none )
+
+                Err err ->
+                    ( setNotice Protocol.NoticeError ("Could not open chat: " ++ err) model, Cmd.none )
+
+        ResearchChanged result ->
+            case result of
+                Ok () ->
+                    ( model, Cmd.none )
+
+                Err err ->
+                    ( setNotice Protocol.NoticeError ("Could not update research: " ++ err) model, Cmd.none )
+
+        StartRename id ->
+            case findMeta id model.sessions of
+                Just meta ->
+                    ( { model
+                        | renaming = Just { sessionId = id, draft = sessionName meta, busy = False }
+                        , confirmDelete = Nothing
+                      }
+                    , Cmd.none
+                    )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        RenameDraftChanged draft ->
+            case model.renaming of
+                Just state ->
+                    ( { model | renaming = Just { state | draft = draft } }, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        SubmitRename ->
+            case model.renaming of
+                Just state ->
+                    if state.busy || String.isEmpty (String.trim state.draft) then
+                        ( model, Cmd.none )
+
+                    else
+                        ( { model | renaming = Just { state | busy = True } }
+                        , patchChatRequest model.auth
+                            state.sessionId
+                            (Encode.object [ ( "title", Encode.string (String.trim state.draft) ) ])
+                            (RenameSaved state.sessionId)
+                        )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        CancelRename ->
+            ( { model | renaming = Nothing }, Cmd.none )
+
+        RenameSaved id result ->
+            case result of
+                Ok () ->
+                    case model.renaming of
+                        Just state ->
+                            if state.sessionId == id then
+                                ( { model | renaming = Nothing }, Cmd.none )
+
+                            else
+                                ( model, Cmd.none )
+
+                        Nothing ->
+                            ( model, Cmd.none )
+
+                Err err ->
+                    let
+                        renaming =
+                            case model.renaming of
+                                Just state ->
+                                    if state.sessionId == id then
+                                        Just { state | busy = False }
+
+                                    else
+                                        model.renaming
+
+                                Nothing ->
+                                    Nothing
+                    in
+                    ( setNotice Protocol.NoticeError ("Could not rename chat: " ++ err) { model | renaming = renaming }
+                    , Cmd.none
+                    )
+
+        RequestDelete id ->
+            ( { model | confirmDelete = Just id, renaming = Nothing }, Cmd.none )
+
+        CancelDelete ->
+            if model.deleting == Nothing then
+                ( { model | confirmDelete = Nothing }, Cmd.none )
+
+            else
+                ( model, Cmd.none )
+
+        ConfirmDelete id ->
+            if model.deleting == Nothing then
+                ( { model | deleting = Just id }
+                , deleteChatRequest model.auth id (DeleteFinished id)
+                )
+
+            else
+                ( model, Cmd.none )
+
+        DeleteFinished id result ->
+            let
+                deleting =
+                    if model.deleting == Just id then
+                        Nothing
+
+                    else
+                        model.deleting
+            in
+            case result of
+                Ok () ->
+                    ( { model
+                        | confirmDelete =
+                            if model.confirmDelete == Just id then
+                                Nothing
+
+                            else
+                                model.confirmDelete
+                        , deleting = deleting
+                      }
+                    , Cmd.none
+                    )
+
+                Err err ->
+                    ( setNotice Protocol.NoticeError ("Could not delete chat: " ++ err) { model | deleting = deleting }
+                    , Cmd.none
+                    )
+
         AuthMsg authMsg ->
             let
                 ( auth, cmd, issued ) =
                     Auth.update authMsg model.auth
+
+                ( ready, durableCmd ) =
+                    maybeCheckDurable { model | auth = auth }
             in
-            ( { model | auth = auth }
+            ( ready
             , Cmd.batch
                 [ Cmd.map AuthMsg cmd
+                , durableCmd
                 , case issued of
                     Just bearer ->
                         Ports.sessionToken (Just bearer)
@@ -350,6 +560,13 @@ signedOut auth model =
         , failedSessions = []
         , eventBuffer = []
         , lastSeq = 0
+        , durable = False
+        , durableChecked = False
+        , creatingChat = False
+        , pendingChat = Nothing
+        , renaming = Nothing
+        , confirmDelete = Nothing
+        , deleting = Nothing
     }
 
 
@@ -437,6 +654,9 @@ noCapabilities =
     , newSession = False
     , model = False
     , thinking = False
+    , research = False
+    , rename = False
+    , delete = False
     }
 
 
@@ -446,7 +666,11 @@ effectiveCapabilities meta =
         meta.capabilities
 
     else
-        noCapabilities
+        { noCapabilities
+            | research = meta.capabilities.research
+            , rename = meta.capabilities.rename
+            , delete = meta.capabilities.delete
+        }
 
 
 isUnavailable : SessionStatus -> Bool
@@ -461,7 +685,14 @@ startSnapshot id model =
         , eventBuffer = []
         , lastSeq = 0
       }
-    , snapshotRequest model.auth id
+    , Cmd.batch
+        [ snapshotRequest model.auth id
+        , if model.durable then
+            openChatRequest model.auth id
+
+          else
+            Cmd.none
+        ]
     )
 
 
@@ -528,6 +759,77 @@ unauthorized decode response =
 
         _ ->
             Result.mapError Failed (decode response)
+
+
+maybeCheckDurable : Model -> ( Model, Cmd Msg )
+maybeCheckDurable model =
+    if Auth.isSignedIn model.auth && not model.durableChecked then
+        ( { model | durableChecked = True }, durableRequest model.auth )
+
+    else
+        ( model, Cmd.none )
+
+
+durableRequest : Auth.Auth -> Cmd Msg
+durableRequest auth =
+    apiRequest auth
+        "GET"
+        "/api/durable"
+        Http.emptyBody
+        (Http.expectStringResponse
+            (\result ->
+                case result of
+                    Ok durable ->
+                        DurableChecked durable
+
+                    Err Unauthorized ->
+                        SessionExpired
+
+                    Err (Failed _) ->
+                        DurableChecked False
+            )
+            (unauthorized durableResult)
+        )
+
+
+durableResult : Http.Response String -> Result String Bool
+durableResult response =
+    case response of
+        Http.GoodStatus_ _ body ->
+            Ok (Protocol.decodeDurable body)
+
+        Http.BadStatus_ _ _ ->
+            Ok False
+
+        Http.BadUrl_ _ ->
+            Ok False
+
+        Http.Timeout_ ->
+            Ok False
+
+        Http.NetworkError_ ->
+            Ok False
+
+
+selectPendingChat : Model -> ( Model, Cmd Msg )
+selectPendingChat model =
+    case model.pendingChat of
+        Just id ->
+            if List.any (\meta -> meta.id == id) model.sessions then
+                if Maybe.map Session.id model.current == Just id || model.loadingSession == Just id then
+                    ( { model | pendingChat = Nothing }, Cmd.none )
+
+                else
+                    selectSession id { model | pendingChat = Nothing }
+
+            else if model.durable then
+                ( model, Cmd.none )
+
+            else
+                ( { model | pendingChat = Nothing }, Cmd.none )
+
+        Nothing ->
+            ( model, Cmd.none )
 
 
 snapshotRequest : Auth.Auth -> String -> Cmd Msg
@@ -651,6 +953,140 @@ responseError body fallback =
             fallback
 
 
+createChatRequest : Auth.Auth -> Cmd Msg
+createChatRequest auth =
+    apiRequest auth
+        "POST"
+        "/api/durable/chats"
+        (Http.jsonBody (Encode.object []))
+        (Http.expectStringResponse
+            (\result ->
+                case result of
+                    Ok id ->
+                        ChatCreated (Ok id)
+
+                    Err Unauthorized ->
+                        SessionExpired
+
+                    Err (Failed err) ->
+                        ChatCreated (Err err)
+            )
+            (unauthorized createChatResult)
+        )
+
+
+createChatResult : Http.Response String -> Result String String
+createChatResult response =
+    case response of
+        Http.GoodStatus_ _ body ->
+            case Decode.decodeString (Decode.field "id" Decode.string) body of
+                Ok id ->
+                    Ok id
+
+                Err _ ->
+                    Err "The server sent an unexpected answer."
+
+        Http.BadStatus_ metadata body ->
+            Err (responseError body ("Request failed (HTTP " ++ String.fromInt metadata.statusCode ++ ")."))
+
+        Http.BadUrl_ url ->
+            Err ("Invalid chat URL: " ++ url)
+
+        Http.Timeout_ ->
+            Err "Request timed out."
+
+        Http.NetworkError_ ->
+            Err "Could not reach the server."
+
+
+apiMutation : Auth.Auth -> String -> String -> Http.Body -> (Result String () -> Msg) -> Cmd Msg
+apiMutation auth method url body toMsg =
+    apiRequest auth method url body
+        (Http.expectStringResponse
+            (\result ->
+                case result of
+                    Ok () ->
+                        toMsg (Ok ())
+
+                    Err Unauthorized ->
+                        SessionExpired
+
+                    Err (Failed err) ->
+                        toMsg (Err err)
+            )
+            (unauthorized unitResult)
+        )
+
+
+unitResult : Http.Response String -> Result String ()
+unitResult response =
+    case response of
+        Http.GoodStatus_ _ _ ->
+            Ok ()
+
+        Http.BadStatus_ metadata body ->
+            Err (responseError body ("Request failed (HTTP " ++ String.fromInt metadata.statusCode ++ ")."))
+
+        Http.BadUrl_ url ->
+            Err ("Invalid URL: " ++ url)
+
+        Http.Timeout_ ->
+            Err "Request timed out."
+
+        Http.NetworkError_ ->
+            Err "Could not reach the server."
+
+
+openChatRequest : Auth.Auth -> String -> Cmd Msg
+openChatRequest auth id =
+    apiMutation auth
+        "POST"
+        ("/api/durable/chats/" ++ Url.percentEncode id ++ "/open")
+        (Http.jsonBody (Encode.object []))
+        ChatOpened
+
+
+patchChatRequest : Auth.Auth -> String -> Encode.Value -> (Result String () -> Msg) -> Cmd Msg
+patchChatRequest auth id fields toMsg =
+    apiMutation auth
+        "PATCH"
+        ("/api/durable/chats/" ++ Url.percentEncode id)
+        (Http.jsonBody fields)
+        toMsg
+
+
+deleteChatRequest : Auth.Auth -> String -> (Result String () -> Msg) -> Cmd Msg
+deleteChatRequest auth id toMsg =
+    apiMutation auth
+        "DELETE"
+        ("/api/durable/chats/" ++ Url.percentEncode id)
+        Http.emptyBody
+        toMsg
+
+
+updateResearch : Bool -> Model -> ( Model, Cmd Msg )
+updateResearch enabled model =
+    case model.current of
+        Nothing ->
+            ( setNotice Protocol.NoticeError "Select a session first." model, Cmd.none )
+
+        Just session ->
+            let
+                meta =
+                    Session.meta session
+            in
+            if meta.capabilities.research then
+                ( model
+                , patchChatRequest model.auth
+                    (Session.id session)
+                    (Encode.object [ ( "research", Encode.bool enabled ) ])
+                    ResearchChanged
+                )
+
+            else
+                ( model, Cmd.none )
+
+
 updateComposer : Composer.Msg -> Model -> ( Model, Cmd Msg )
 updateComposer msg model =
     case msg of
@@ -677,6 +1113,9 @@ updateComposer msg model =
 
         Composer.ThinkingChanged level ->
             sendAction (Protocol.SetThinking level) model
+
+        Composer.ResearchToggled enabled ->
+            updateResearch enabled model
 
         Composer.NoOp ->
             ( model, Cmd.none )
@@ -967,7 +1406,14 @@ metaEvent id meta model =
             else
                 model.notice
     in
-    ensureSelection { model | sessions = upsertMeta meta model.sessions, current = current, notice = notice }
+    let
+        ( ensured, ensureCmd ) =
+            ensureSelection { model | sessions = upsertMeta meta model.sessions, current = current, notice = notice }
+
+        ( selected, selectCmd ) =
+            selectPendingChat ensured
+    in
+    ( selected, Cmd.batch [ ensureCmd, selectCmd ] )
 
 
 sessionsEvent : List SessionMeta -> Model -> ( Model, Cmd Msg )
@@ -997,7 +1443,14 @@ sessionsEvent metas model =
                 Nothing ->
                     Nothing
     in
-    ensureSelection { model | sessions = metas, current = current, notice = sessionsNotice metas model }
+    let
+        ( ensured, ensureCmd ) =
+            ensureSelection { model | sessions = metas, current = current, notice = sessionsNotice metas model }
+
+        ( selected, selectCmd ) =
+            selectPendingChat ensured
+    in
+    ( selected, Cmd.batch [ ensureCmd, selectCmd ] )
 
 
 sessionsNotice : List SessionMeta -> Model -> Maybe Notice
@@ -1528,6 +1981,7 @@ viewSessionMeta meta =
             Nothing ->
                 text ""
         , statusBadge meta.status
+        , viewActivityIndicator meta
         , span [ class "meta-item usage" ]
             [ text
                 ("Input "
@@ -1545,6 +1999,20 @@ viewSessionMeta meta =
 statusBadge : SessionStatus -> Html Msg
 statusBadge status =
     span [ class ("status-badge status-" ++ statusClass status) ] [ text (statusLabel status) ]
+
+
+viewActivityIndicator : SessionMeta -> Html Msg
+viewActivityIndicator meta =
+    if meta.status == Running || meta.compacting == True then
+        span [ class "activity-indicator", attribute "aria-live" "polite", attribute "aria-label" "Agent is working" ]
+            [ span [ class "activity-label" ]
+                [ text (if meta.compacting == True then "Compacting…" else "Thinking…") ]
+            , span [ class "activity-dots", attribute "aria-hidden" "true" ]
+                [ span [] [], span [] [], span [] [] ]
+            ]
+
+    else
+        text ""
 
 
 headerButtons : Model -> List (Html Msg)
@@ -1728,8 +2196,26 @@ viewDrawer model =
                     ]
                     [ text "Close" ]
                 ]
+            , if model.durable then
+                button
+                    [ class "button drawer-new-chat"
+                    , attribute "type" "button"
+                    , onClick NewChat
+                    , disabled model.creatingChat
+                    ]
+                    [ text
+                        (if model.creatingChat then
+                            "Creating…"
+
+                         else
+                            "New chat"
+                        )
+                    ]
+
+              else
+                text ""
             , ul [ class "session-list" ]
-                (List.map (sessionRow model.approvals model.current model.collapsedRoots) rows)
+                (List.map (sessionRow model) rows)
             , if List.isEmpty model.sessions then
                 div [ class "drawer-empty" ] [ text "No sessions yet." ]
 
@@ -1933,14 +2419,14 @@ compareMaybeFloat left right =
             EQ
 
 
-sessionRow : Approvals.Model -> Maybe Session.Session -> List String -> ( SessionMeta, Int, Bool ) -> Html Msg
-sessionRow approvals current collapsed ( meta, depth, hasChildren ) =
+sessionRow : Model -> ( SessionMeta, Int, Bool ) -> Html Msg
+sessionRow model ( meta, depth, hasChildren ) =
     let
         pending =
-            Approvals.pendingIn approvals meta.id
+            Approvals.pendingIn model.approvals meta.id
 
         selected =
-            case current of
+            case model.current of
                 Just session ->
                     Session.id session == meta.id
 
@@ -1951,7 +2437,10 @@ sessionRow approvals current collapsed ( meta, depth, hasChildren ) =
             depth > 0
 
         isCollapsed =
-            List.member meta.id collapsed
+            List.member meta.id model.collapsedRoots
+
+        capabilities =
+            effectiveCapabilities meta
     in
     li
         [ classList
@@ -2015,6 +2504,150 @@ sessionRow approvals current collapsed ( meta, depth, hasChildren ) =
                 , div [ class "session-item-model" ]
                     [ text (Maybe.withDefault "No model" meta.model) ]
                 ]
+            ]
+        , if capabilities.rename || capabilities.delete then
+            sessionActions meta capabilities
+
+          else
+            text ""
+        , case model.renaming of
+            Just state ->
+                if state.sessionId == meta.id then
+                    renameForm state
+
+                else
+                    text ""
+
+            Nothing ->
+                text ""
+        , case model.confirmDelete of
+            Just deleteId ->
+                if deleteId == meta.id then
+                    deleteConfirmation model meta
+
+                else
+                    text ""
+
+            Nothing ->
+                text ""
+        ]
+
+
+sessionActions : SessionMeta -> Protocol.SessionCapabilities -> Html Msg
+sessionActions meta capabilities =
+    div [ class "session-item-actions" ]
+        (List.filterMap identity
+            [ if capabilities.rename then
+                Just
+                    (button
+                        [ class "button session-action session-rename"
+                        , attribute "type" "button"
+                        , attribute "aria-label" ("Rename " ++ sessionName meta)
+                        , onClick (StartRename meta.id)
+                        ]
+                        [ text "Rename" ]
+                    )
+
+              else
+                Nothing
+            , if capabilities.delete then
+                Just
+                    (button
+                        [ class "button session-action session-delete"
+                        , attribute "type" "button"
+                        , attribute "aria-label" ("Delete " ++ sessionName meta)
+                        , onClick (RequestDelete meta.id)
+                        ]
+                        [ text "Delete" ]
+                    )
+
+              else
+                Nothing
+            ]
+        )
+
+
+renameForm : RenameState -> Html Msg
+renameForm state =
+    let
+        inputId =
+            "rename-chat-" ++ state.sessionId
+    in
+    div [ class "session-rename" ]
+        [ label [ class "session-rename-label", for inputId ] [ text "Chat name" ]
+        , input
+            [ id inputId
+            , class "session-rename-input"
+            , attribute "type" "text"
+            , value state.draft
+            , disabled state.busy
+            , onInput RenameDraftChanged
+            ]
+            []
+        , div [ class "session-rename-actions" ]
+            [ button
+                [ class "button primary session-rename-save"
+                , attribute "type" "button"
+                , disabled (state.busy || String.isEmpty (String.trim state.draft))
+                , onClick SubmitRename
+                ]
+                [ text
+                    (if state.busy then
+                        "Saving…"
+
+                     else
+                        "Save"
+                    )
+                ]
+            , button
+                [ class "button session-rename-cancel"
+                , attribute "type" "button"
+                , disabled state.busy
+                , onClick CancelRename
+                ]
+                [ text "Cancel" ]
+            ]
+        ]
+
+
+deleteConfirmation : Model -> SessionMeta -> Html Msg
+deleteConfirmation model meta =
+    let
+        name =
+            sessionName meta
+
+        busy =
+            model.deleting == Just meta.id
+    in
+    div
+        [ class "session-confirm"
+        , attribute "role" "alertdialog"
+        , attribute "aria-label" ("Delete " ++ name)
+        ]
+        [ span [ class "session-confirm-text" ]
+            [ text ("Delete " ++ name ++ "? This cannot be undone.") ]
+        , div [ class "session-confirm-actions" ]
+            [ button
+                [ class "button danger session-confirm-delete"
+                , attribute "type" "button"
+                , disabled busy
+                , onClick (ConfirmDelete meta.id)
+                ]
+                [ text
+                    (if busy then
+                        "Deleting…"
+
+                     else
+                        "Delete"
+                    )
+                ]
+            , button
+                [ class "button session-confirm-cancel"
+                , attribute "type" "button"
+                , disabled busy
+                , onClick CancelDelete
+                ]
+                [ text "Cancel" ]
             ]
         ]
 
@@ -2129,6 +2762,7 @@ composerConfig model session =
     , model = meta.model
     , thinkingLevels = meta.thinkingLevels
     , thinkingLevel = meta.thinkingLevel
+    , research = meta.research
     , capabilities = effectiveCapabilities meta
     , queue = Session.queue session
     }

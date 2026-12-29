@@ -386,6 +386,7 @@ meta sessionId =
     , models = []
     , thinkingLevel = Nothing
     , thinkingLevels = []
+    , research = Nothing
     , status = Protocol.Offline
     , controllable = True
     , capabilities = Protocol.defaultCapabilities

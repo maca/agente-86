@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createConnection, type Socket } from "node:net";
-import { get as httpGet, type IncomingMessage } from "node:http";
+import { get as httpGet, request as httpRequest, type IncomingMessage } from "node:http";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,6 +15,29 @@ async function waitFor(predicate: () => boolean, message: string): Promise<void>
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+test("http listens on a unix socket without opening a tcp port", async (t) => {
+  const dir = await mkdtemp(join(process.cwd(), ".pi-webchat-test-"));
+  const listenSocket = join(dir, "http.sock");
+  const daemon = await startDaemon({ listenSocket, sockPath: join(dir, "daemon.sock"), staticDir: join(dir, "static") });
+  t.after(async () => { await daemon.close(); await rm(dir, { recursive: true, force: true }); });
+  assert.equal(daemon.listenSocket, listenSocket);
+  assert.equal(daemon.port, undefined);
+  assert.equal((await stat(listenSocket)).mode & 0o777, 0o600);
+  const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const request = httpRequest({ socketPath: listenSocket, path: "/", headers: { host: "pi.tail.internal" } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    request.on("error", reject);
+    request.end();
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.body, /pi-webchat/);
+  await daemon.close();
+  await assert.rejects(stat(listenSocket), { code: "ENOENT" });
+});
 
 async function fixture(): Promise<{ daemon: Daemon; dir: string; base: string }> {
   const dir = await mkdtemp(join(process.cwd(), ".pi-webchat-test-"));

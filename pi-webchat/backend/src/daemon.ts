@@ -560,6 +560,8 @@ export function createHub(options: SessionHubOptions = {}): SessionHub {
 export interface DaemonOptions {
   port?: number;
   host?: string;
+  /** Listen for HTTP/SSE on this unix socket instead of host and port. */
+  listenSocket?: string;
   sockPath?: string;
   staticDir?: string;
   /** A `scrypt$…` hash line; with neither this nor passwordFile the UI is unauthenticated. */
@@ -587,10 +589,13 @@ export interface DaemonOptions {
   downloadTicketTtlMs?: number;
   maxDownloadTickets?: number;
   maxDownloadTicketsPerLogin?: number;
+  /** Answers requests under /api/durable after auth and origin checks; true when handled. */
+  extraRoutes?: (request: IncomingMessage, response: ServerResponse, url: URL) => boolean | Promise<boolean>;
 }
 
 export interface Daemon {
-  port: number;
+  port?: number;
+  listenSocket?: string;
   sockPath: string;
   sessions: Map<string, SessionState>;
   hub: SessionHub;
@@ -778,9 +783,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     endedTtlMs: options.endedTtlMs,
     maxEndedChildren: options.maxEndedChildren,
   });
+  const listenSocket = options.listenSocket;
+  if (listenSocket !== undefined) {
+    if (!listenSocket.startsWith("/") || listenSocket.includes("\0") || Buffer.byteLength(listenSocket) > 103) {
+      throw new Error("listen socket needs an absolute unix socket path of at most 103 bytes");
+    }
+    if (options.port !== undefined || options.host !== undefined) {
+      throw new Error("give either a listen socket or host and port, not both");
+    }
+  }
   const portOption = options.port ?? 8787;
   const host = options.host ?? "127.0.0.1";
   const sockPath = options.sockPath ?? defaultSocketPath();
+  if (listenSocket !== undefined && listenSocket === sockPath) throw new Error("listen socket must differ from the extension socket");
   const staticDir = options.staticDir ?? resolve("frontend/static");
   const password = await resolvePassword(options);
   const sessions = new SessionTable({ idleMs: options.sessionIdleMs, maxAgeMs: options.sessionMaxAgeMs });
@@ -1253,6 +1268,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       }
     }
 
+    if (options.extraRoutes && (url.pathname === "/api/durable" || url.pathname.startsWith("/api/durable/"))) {
+      if (!sameOrigin(request)) {
+        json(response, 403, { error: "cross-origin request refused" });
+        return;
+      }
+      if (await options.extraRoutes(request, response, url)) return;
+      text(response, 404, "Not found");
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/api/file/ticket") {
       await handleDownloadTicket(request, response, token);
       return;
@@ -1390,18 +1415,28 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     });
   });
 
+  let listenSocketBound = false;
   try {
     await mkdir(dirname(sockPath), { recursive: true, mode: 0o700 });
     await removeStaleSocket(sockPath);
     await listen(extensionServer, sockPath);
     await chmod(sockPath, 0o600);
-    await listen(httpServer, portOption, host);
+    if (listenSocket !== undefined) {
+      await mkdir(dirname(listenSocket), { recursive: true, mode: 0o700 });
+      await removeStaleSocket(listenSocket);
+      await listen(httpServer, listenSocket);
+      listenSocketBound = true;
+      await chmod(listenSocket, 0o600);
+    } else {
+      await listen(httpServer, portOption, host);
+    }
   } catch (error) {
     const bound = extensionServer.listening;
     const closing = [closeServer(extensionServer), closeServer(httpServer)];
     for (const socket of extensionSockets) socket.destroy();
     await Promise.all(closing);
     if (bound) await rm(sockPath, { force: true });
+    if (listenSocketBound && listenSocket !== undefined) await rm(listenSocket, { force: true });
     throw error;
   }
 
@@ -1416,10 +1451,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
   }, options.sessionSweepMs ?? 5_000);
   sweep.unref();
   const address = httpServer.address();
-  const port = typeof address === "object" && address ? address.port : portOption;
+  const port = listenSocket !== undefined ? undefined : (typeof address === "object" && address ? address.port : portOption);
 
   return {
     port,
+    listenSocket,
     sockPath,
     sessions: hub.sessions,
     hub,
@@ -1444,6 +1480,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       for (const socket of extensionSockets) socket.destroy();
       await Promise.all(closing);
       await rm(sockPath, { force: true });
+      if (listenSocket !== undefined) await rm(listenSocket, { force: true });
     },
   };
 }
@@ -1462,6 +1499,7 @@ export function cliOptions(argv: string[]): DaemonOptions {
     if (arg === "--no-password") noPassword = true;
     else if (arg === "--port" && value) options.port = Number(value);
     else if (arg === "--host" && value) options.host = value;
+    else if (arg === "--listen-socket" && value) options.listenSocket = value;
     else if (arg === "--sock" && value) options.sockPath = value;
     else if (arg === "--static" && value) options.staticDir = value;
     else if (arg === "--password-file" && value) options.passwordFile = value;
@@ -1475,12 +1513,15 @@ export function cliOptions(argv: string[]): DaemonOptions {
     if (arg !== "--no-password") index += 1;
   }
   if (noPassword === (options.passwordFile !== undefined)) throw new Error("give exactly one of --password-file PATH or --no-password");
+  if (options.listenSocket !== undefined && (options.port !== undefined || options.host !== undefined)) {
+    throw new Error("give either --listen-socket PATH or --host/--port");
+  }
   return options;
 }
 
 async function main(): Promise<void> {
   const daemon = await startDaemon(cliOptions(process.argv.slice(2)));
-  console.log(`pi-webchat daemon listening on port ${daemon.port}`);
+  console.log(`pi-webchat daemon listening on ${daemon.listenSocket ?? `port ${daemon.port}`}`);
   const shutdown = () => void daemon.close();
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);

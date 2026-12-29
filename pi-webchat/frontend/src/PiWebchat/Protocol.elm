@@ -30,6 +30,7 @@ module PiWebchat.Protocol exposing
     , decodeSessionMeta
     , decodeTask
     , decodeToolState
+    , decodeDurable
     , encodeCommand
     )
 
@@ -47,7 +48,7 @@ kept as raw JSON instead of breaking the stream.
 
 # Events
 
-@docs ServerEvent, DeltaKind, NoticeLevel, decodeServerEvent, decodeSnapshot, decodeSessionMeta, decodeTask, decodeToolState
+@docs ServerEvent, DeltaKind, NoticeLevel, decodeServerEvent, decodeSnapshot, decodeSessionMeta, decodeTask, decodeToolState, decodeDurable
 
 
 # Commands
@@ -181,6 +182,9 @@ type alias SessionCapabilities =
     , newSession : Bool
     , model : Bool
     , thinking : Bool
+    , research : Bool
+    , rename : Bool
+    , delete : Bool
     }
 
 
@@ -196,6 +200,9 @@ defaultCapabilities =
     , newSession = True
     , model = True
     , thinking = True
+    , research = False
+    , rename = False
+    , delete = False
     }
 
 
@@ -228,6 +235,7 @@ type alias SessionMeta =
     , models : List String
     , thinkingLevel : Maybe String
     , thinkingLevels : List String
+    , research : Maybe Bool
     , status : SessionStatus
     , controllable : Bool
     , capabilities : SessionCapabilities
@@ -579,7 +587,7 @@ decodeSessionMeta =
         (\id name cwd model models thinkingLevel thinkingLevels status ->
             \controllable usage contextPercent compacting pid parentId updatedAt ->
                 \forkedFrom agentId agentType agentDescription agentStatus depth linkage order ->
-                    \createdAt startedAt completedAt capabilities ->
+                    \createdAt startedAt completedAt capabilities research ->
                         { id = id
                         , name = name
                         , cwd = cwd
@@ -587,6 +595,7 @@ decodeSessionMeta =
                         , models = models
                         , thinkingLevel = thinkingLevel
                         , thinkingLevels = thinkingLevels
+                        , research = research
                         , status = status
                         , controllable = controllable
                         , capabilities = capabilities
@@ -642,11 +651,12 @@ decodeSessionMeta =
             )
         |> Decode.andThen
             (\construct ->
-                Decode.map4 construct
+                Decode.map5 construct
                     (Decode.maybe (Decode.field "createdAt" Decode.float))
                     (Decode.maybe (Decode.field "startedAt" Decode.float))
                     (Decode.maybe (Decode.field "completedAt" Decode.float))
                     (withDefault defaultCapabilities (Decode.field "capabilities" decodeCapabilities))
+                    (Decode.maybe (Decode.field "research" Decode.bool))
             )
 
 
@@ -730,6 +740,13 @@ decodeCapabilities =
         (withDefault True (Decode.field "newSession" Decode.bool))
         (withDefault True (Decode.field "model" Decode.bool))
         (withDefault True (Decode.field "thinking" Decode.bool))
+        |> Decode.andThen
+            (\construct ->
+                Decode.map3 construct
+                    (withDefault False (Decode.field "research" Decode.bool))
+                    (withDefault False (Decode.field "rename" Decode.bool))
+                    (withDefault False (Decode.field "delete" Decode.bool))
+            )
 
 
 decodeUsage : Decoder Usage
@@ -745,6 +762,14 @@ decodeUsage =
             , Decode.succeed 0
             ]
         )
+
+
+{-| Only a JSON reply whose `durable` field is true marks a durable server.
+-}
+decodeDurable : String -> Bool
+decodeDurable body =
+    Decode.decodeString (Decode.field "durable" Decode.bool) body
+        |> Result.withDefault False
 
 
 {-| Decode a live tool state.

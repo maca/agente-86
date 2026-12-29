@@ -1,4 +1,4 @@
-# pi-webchat: a web UI for pi sessions, served on loopback (:8787) by a Node
+# pi-webchat: a web UI for pi sessions, served on a unix socket by a Node
 # daemon. By default it runs from the flake's store copy; `checkout` points it
 # (and the pi extension it installs) at a live working tree instead. Browsers
 # sign in with a password whose scrypt hash (`pi-webchat-hash-password`) is in
@@ -28,8 +28,7 @@ let
       state="$HOME/.local/state/pi-webchat"
       mkdir -p "$state"
       exec node "$root/pi-webchat/backend/src/daemon.ts" \
-        --host 127.0.0.1 \
-        --port 8787 \
+        --listen-socket "$state/http.sock" \
         --sock "$state/agent.sock" \
         --static "$root/pi-webchat/frontend/static" \
         ${if cfg.passwordFile != null then "--password-file " + lib.escapeShellArg cfg.passwordFile else "--no-password"} \

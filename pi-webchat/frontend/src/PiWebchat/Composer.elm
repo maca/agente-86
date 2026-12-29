@@ -48,6 +48,7 @@ type alias Config =
     , model : Maybe String
     , thinkingLevels : List String
     , thinkingLevel : Maybe String
+    , research : Maybe Bool
     , capabilities : SessionCapabilities
     , queue : List QueueItem
     }
@@ -64,6 +65,7 @@ type Msg
     | New
     | ModelChanged String
     | ThinkingChanged String
+    | ResearchToggled Bool
     | NoOp
 
 
@@ -120,23 +122,14 @@ view config =
         ]
         [ phoneQueue config
         , div [ class "composer-inner glass-island" ]
-            [ textarea
-                [ class "composer-input"
-                , rows 1
-                , value config.composer.draft
-                , placeholder
-                    (if capabilities.prompt then
-                        "Ask pi…"
+            [ if capabilities.research then
+                div [ class "composer-input-row" ]
+                    [ promptInput config
+                    , researchToggle config
+                    ]
 
-                     else
-                        "Read-only session"
-                    )
-                , attribute "aria-label" "Prompt"
-                , disabled (not capabilities.prompt)
-                , onInput DraftChanged
-                , preventDefaultOn "keydown" (keydownDecoder config)
-                ]
-                []
+              else
+                promptInput config
             , div [ class "composer-status" ]
                 [ if config.status == Running && capabilities.prompt then
                     span [ class "composer-mode-hint" ]
@@ -154,6 +147,27 @@ view config =
         ]
 
 
+promptInput : Config -> Html Msg
+promptInput config =
+    textarea
+        [ class "composer-input"
+        , rows 1
+        , value config.composer.draft
+        , placeholder
+            (if config.capabilities.prompt then
+                "Ask pi…"
+
+             else
+                "Read-only session"
+            )
+        , attribute "aria-label" "Prompt"
+        , disabled (not config.capabilities.prompt)
+        , onInput DraftChanged
+        , preventDefaultOn "keydown" (keydownDecoder config)
+        ]
+        []
+
+
 composerButton : String -> String -> Msg -> Bool -> Html Msg
 composerButton className labelText msg isDisabled =
     button
@@ -163,6 +177,35 @@ composerButton className labelText msg isDisabled =
         , disabled isDisabled
         ]
         [ text labelText ]
+
+
+researchToggle : Config -> Html Msg
+researchToggle config =
+    let
+        enabled =
+            Maybe.withDefault False config.research
+    in
+    button
+        [ classList [ ( "button composer-research", True ), ( "active", enabled ) ]
+        , type_ "button"
+        , attribute "aria-label" "Research"
+        , attribute "aria-pressed"
+            (if enabled then
+                "true"
+
+             else
+                "false"
+            )
+        , onClick (ResearchToggled (not enabled))
+        ]
+        [ text
+            (if enabled then
+                "Research on"
+
+             else
+                "Research off"
+            )
+        ]
 
 
 runningActions : Config -> List (Html Msg)

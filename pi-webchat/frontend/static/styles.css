@@ -458,6 +458,60 @@ button:disabled {
   color: var(--muted);
 }
 
+.activity-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--accent);
+  font-size: 14px;
+}
+
+.activity-label {
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-dots {
+  display: inline-flex;
+  gap: 0.2rem;
+}
+
+.activity-dots > span {
+  width: 0.35rem;
+  height: 0.35rem;
+  border-radius: 50%;
+  background: currentColor;
+  animation: activity-pulse 1.2s ease-in-out infinite;
+}
+
+.activity-dots > span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.activity-dots > span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes activity-pulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-0.12rem);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-dots > span {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .header-actions {
   display: flex;
   flex-wrap: wrap;
@@ -828,6 +882,27 @@ button:disabled {
   margin: 0 auto;
 }
 
+.composer-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.4rem;
+}
+
+.composer-input-row .composer-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.composer-research {
+  flex: 0 0 auto;
+}
+
+.composer-research.active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
 .composer-input {
   display: block;
   width: 100%;
@@ -932,6 +1007,11 @@ button:disabled {
   font-weight: 700;
 }
 
+.drawer-new-chat {
+  width: 100%;
+  margin-bottom: 0.6rem;
+}
+
 .session-list {
   display: flex;
   flex-direction: column;
@@ -939,6 +1019,59 @@ button:disabled {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.session-item-actions,
+.session-rename,
+.session-confirm {
+  margin-top: 0.35rem;
+}
+
+.session-item-actions,
+.session-rename-actions,
+.session-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.session-item-actions .button {
+  min-height: 1.75rem;
+  padding: 0.2rem 0.5rem;
+  font-size: 13px;
+}
+
+.session-rename-label {
+  display: block;
+  margin-bottom: 0.2rem;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.session-rename-input {
+  display: block;
+  width: 100%;
+  min-height: 2rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  padding: 0.3rem 0.5rem;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.session-confirm {
+  border: 1px solid var(--danger);
+  border-radius: 0.4rem;
+  padding: 0.55rem;
+  background: var(--danger-bg);
+}
+
+.session-confirm-text {
+  display: block;
+  margin-bottom: 0.4rem;
+  overflow-wrap: anywhere;
+  font-size: 14px;
 }
 
 .session-item {
@@ -2350,6 +2483,23 @@ body[data-approval-offscreen="up"] .approval-jump::after {
     pointer-events: auto;
   }
 
+  .composer-input-row {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
+
+  .composer-input-row .composer-input {
+    width: auto;
+  }
+
+  .composer-research {
+    min-height: 44px;
+    border-radius: 17px;
+    padding: 4px 10px;
+    font-size: 13px;
+  }
+
   .composer-input {
     grid-column: 1;
     grid-row: 1;
@@ -2497,6 +2647,18 @@ body[data-approval-offscreen="up"] .approval-jump::after {
   .session-item {
     min-height: 44px;
     padding: 10px;
+  }
+
+  .session-item-actions .button,
+  .session-rename .button,
+  .session-confirm .button,
+  .drawer-new-chat {
+    min-height: 44px;
+  }
+
+  .session-rename-input {
+    min-height: 44px;
+    font-size: 16px;
   }
 
   .session-collapse,

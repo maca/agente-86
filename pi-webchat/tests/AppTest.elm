@@ -5,6 +5,7 @@ import Html.Attributes as Attr
 import Json.Decode as Decode
 import Json.Encode as Encode
 import PiWebchat.App as App
+import PiWebchat.Composer as Composer
 import PiWebchat.Protocol as Protocol
 import PiWebchat.Session as Session
 import PiWebchat.Tasks as Tasks
@@ -22,6 +23,7 @@ suite =
         , describe "event ordering" orderingTests
         , describe "queued messages" queueTests
         , describe "approvals in the feed" approvalFeedTests
+        , describe "durable chats" durableTests
         , describe "phone chrome" phoneChromeTests
         ]
 
@@ -168,6 +170,101 @@ phoneChromeTests =
             |> Query.find [ Selector.class "phone-parent-back" ]
             |> Event.simulate Event.click
             |> Event.expect (App.SelectSession "root")
+    ]
+
+
+durableTests : List Test
+durableTests =
+    [ test "classic sessions hide durable and optional chat controls" <| \_ ->
+        let
+            loaded =
+                snapshotLoaded "root" rootSnapshotJson sessionsModel
+        in
+        Expect.all
+            [ \query -> query |> Query.hasNot [ Selector.class "drawer-new-chat" ]
+            , \query -> query |> Query.hasNot [ Selector.class "composer-research" ]
+            , \query -> query |> Query.hasNot [ Selector.class "session-rename" ]
+            , \query -> query |> Query.hasNot [ Selector.class "session-delete" ]
+            ]
+            (App.view loaded |> Query.fromHtml)
+    , test "a durable new chat is selected once its id appears in the session list" <| \_ ->
+        let
+            durable =
+                Tuple.first (App.update (App.DurableChecked True) sessionsModel)
+
+            loaded =
+                snapshotLoaded "root" rootSnapshotJson durable
+
+            ( creating, _ ) =
+                App.update App.NewChat loaded
+
+            pending =
+                Tuple.first (App.update (App.ChatCreated (Ok "new-chat")) creating)
+
+            appeared =
+                sendEvent durableNewChatSessionsJson pending
+        in
+        Expect.all
+            [ \_ -> App.view loaded |> Query.fromHtml |> Query.find [ Selector.class "drawer-new-chat" ] |> Query.has [ Selector.text "New chat" ]
+            , \_ -> App.view loaded |> Query.fromHtml |> Query.find [ Selector.class "drawer-new-chat" ] |> Event.simulate Event.click |> Event.expect App.NewChat
+            , \_ -> Expect.equal True creating.creatingChat
+            , \_ -> Expect.equal (Just "new-chat") pending.pendingChat
+            , \_ -> Expect.equal (Just "new-chat") appeared.loadingSession
+            , \_ -> Expect.equal Nothing appeared.pendingChat
+            ]
+            ()
+    , test "research shows the server value, sends a toggle, and reports errors as notices" <| \_ ->
+        let
+            loaded =
+                snapshotLoaded "root" durableSnapshotJson sessionsModel
+
+            offView =
+                App.view loaded |> Query.fromHtml
+
+            requested =
+                Tuple.first (App.update (App.ComposerMsg (Composer.ResearchToggled True)) loaded)
+
+            updated =
+                sendEvent durableResearchOnMetaJson requested
+
+            failed =
+                Tuple.first (App.update (App.ResearchChanged (Err "research unavailable")) updated)
+        in
+        Expect.all
+            [ \_ -> offView |> Query.find [ Selector.class "composer-research" ] |> Query.has [ Selector.attribute (Attr.attribute "aria-pressed" "false") ]
+            , \_ -> offView |> Query.find [ Selector.class "composer-research" ] |> Event.simulate Event.click |> Event.expect (App.ComposerMsg (Composer.ResearchToggled True))
+            , \_ -> App.view requested |> Query.fromHtml |> Query.find [ Selector.class "composer-research" ] |> Query.has [ Selector.attribute (Attr.attribute "aria-pressed" "false") ]
+            , \_ -> App.view updated |> Query.fromHtml |> Query.find [ Selector.class "composer-research" ] |> Query.has [ Selector.attribute (Attr.attribute "aria-pressed" "true") ]
+            , \_ -> App.view failed |> Query.fromHtml |> Query.find [ Selector.class "notice-error" ] |> Query.has [ Selector.text "Could not update research: research unavailable" ]
+            ]
+            ()
+    , test "rename and delete follow session capabilities and delete confirms the chat name" <| \_ ->
+        let
+            loaded =
+                snapshotLoaded "root" durableSnapshotJson sessionsModel
+
+            renaming =
+                Tuple.first (App.update (App.StartRename "root") loaded)
+
+            renamed =
+                Tuple.first (App.update (App.RenameSaved "root" (Ok ())) renaming)
+
+            confirming =
+                Tuple.first (App.update (App.RequestDelete "root") loaded)
+
+            failedDelete =
+                Tuple.first (App.update (App.DeleteFinished "root" (Err "still busy")) confirming)
+        in
+        Expect.all
+            [ \_ -> App.view loaded |> Query.fromHtml |> Query.find [ Selector.class "session-rename" ] |> Event.simulate Event.click |> Event.expect (App.StartRename "root")
+            , \_ -> App.view loaded |> Query.fromHtml |> Query.find [ Selector.class "session-delete" ] |> Event.simulate Event.click |> Event.expect (App.RequestDelete "root")
+            , \_ -> App.view renaming |> Query.fromHtml |> Query.find [ Selector.class "session-rename-input" ] |> Query.has [ Selector.attribute (Attr.value "Main session") ]
+            , \_ -> Expect.equal Nothing renamed.renaming
+            , \_ -> App.view confirming |> Query.fromHtml |> Query.find [ Selector.class "session-confirm-text" ] |> Query.has [ Selector.text "Delete Main session? This cannot be undone." ]
+            , \_ -> App.view confirming |> Query.fromHtml |> Query.find [ Selector.class "session-confirm-delete" ] |> Event.simulate Event.click |> Event.expect (App.ConfirmDelete "root")
+            , \_ -> App.view failedDelete |> Query.fromHtml |> Query.find [ Selector.class "notice-error" ] |> Query.has [ Selector.text "Could not delete chat: still busy" ]
+            ]
+            ()
     ]
 
 
@@ -543,6 +640,7 @@ fallbackSnapshot =
         , models = []
         , thinkingLevel = Nothing
         , thinkingLevels = []
+        , research = Nothing
         , status = Protocol.Offline
         , controllable = False
         , capabilities =
@@ -554,6 +652,9 @@ fallbackSnapshot =
             , newSession = False
             , model = False
             , thinking = False
+            , research = False
+            , rename = False
+            , delete = False
             }
         , usage = Protocol.emptyUsage
         , contextPercent = Nothing
@@ -664,6 +765,38 @@ finishedSnapshotJson =
        "capabilities":{"prompt":false,"steer":false,"followUp":false,"abort":false,"compact":false,"newSession":false,"model":false,"thinking":false}},
      "messages":[{"role":"user","content":[{"type":"text","text":"done"}]}],
      "partial":null,"tools":[],"tasks":[],"seq":1}
+    """
+
+
+durableSnapshotJson : String
+durableSnapshotJson =
+    """
+    {"meta":{"id":"root","name":"Main session","status":"running","controllable":true,
+      "research":false,
+      "capabilities":{"prompt":true,"steer":true,"followUp":true,"abort":true,"compact":true,"newSession":true,"model":true,"thinking":true,
+        "research":true,"rename":true,"delete":true}},
+     "messages":[{"role":"user","content":[{"type":"text","text":"snapshot"}]}],
+     "partial":null,"tools":[],"tasks":[],"seq":2}
+    """
+
+
+durableResearchOnMetaJson : String
+durableResearchOnMetaJson =
+    """
+    {"t":"meta","sessionId":"root","meta":{"id":"root","name":"Main session","status":"running","controllable":true,
+      "research":true,
+      "capabilities":{"prompt":true,"steer":true,"followUp":true,"abort":true,"compact":true,"newSession":true,"model":true,"thinking":true,
+        "research":true,"rename":true,"delete":true}}}
+    """
+
+
+durableNewChatSessionsJson : String
+durableNewChatSessionsJson =
+    """
+    {"t":"sessions","sessions":[
+      {"id":"root","name":"Main session","status":"running","controllable":true},
+      {"id":"new-chat","name":"New chat","status":"idle","controllable":true}
+    ]}
     """
 
 

@@ -50,6 +50,8 @@ pkgs.runCommand "pi-webchat-darwin-module" { } ''
   expect() { grep -qF -- "$2" "$1" || { echo "missing in $1: $2" >&2; exit 1; }; }
   refuse() { if grep -qF -- "$2" "$1"; then echo "unexpected in $1: $2" >&2; exit 1; fi; }
 
+  expect "$configured" "--listen-socket \"$state/http.sock\""
+  refuse "$configured" "--port"
   expect "$configured" "--password-file /var/run/age/pi-webchat-password"
   expect "$configured" "--session-idle 60"
   expect "$configured" "--session-max-age 7200"

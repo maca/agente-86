@@ -349,6 +349,8 @@ test("the command line needs a password choice and takes session timeouts in sec
   assert.equal(options.sessionIdleMs, 900_000);
   assert.equal(options.sessionMaxAgeMs, 172_800_000);
   assert.equal(options.port, 1);
+  assert.equal(cliOptions(["--no-password", "--listen-socket", "/x/http.sock"]).listenSocket, "/x/http.sock");
+  assert.throws(() => cliOptions(["--no-password", "--listen-socket", "/x/http.sock", "--port", "1"]), /--listen-socket PATH or --host\/--port/);
   assert.throws(() => cliOptions(["--no-password", "--session-idle", "0"]), /positive/);
   assert.throws(() => cliOptions(["--no-password", "--session-idle", "1.5"]), /positive/);
 
