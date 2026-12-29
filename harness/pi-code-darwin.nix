@@ -160,6 +160,7 @@ let
     # /etc/profiles/per-user/<user>/bin) are NOT on it. Any host tool an
     # extension execs must be listed here, not merely installed via
     # home.packages; powerdraw is here for the power-hud extension.
+    priorityInputs = [ pass-shim sandboxPass.gh-shim sandboxPass.pass-sandbox sandboxPass.gate sandboxPass.git-shim ];
     runtimeInputs = [ cdp-mcp nodejs pass-shim gnupg chrome-ctl agent-browser claude-code sandboxPass.gh-shim gh sandboxPass.pass-sandbox sandboxPass.gate sandboxPass.git-shim ffmpeg pi-pane-edit ]
       ++ lib.optionals (jira != null) [ jira-cli-go jira-shim ]
       ++ lib.optionals (powerdraw != null) [ powerdraw ]
@@ -178,7 +179,7 @@ let
     # PI_RC_* overrides /rc's endpoint and token (pi-remote-control-patch.mjs).
     # OSC7577_TOKEN lets pi register its resume command with Rex; pi consumes
     # and unsets it before starting extensions or other child processes.
-    dynamicEnvPrefixes = [ "ANTHROPIC" "PI_PANE_RDV" "PI_RC_" "OSC7577_TOKEN" ];
+    dynamicEnvPrefixes = [ "ANTHROPIC" "PI_PANE_RDV" "PI_RC_" "OSC7577_TOKEN" "PI_TIMING=" ];
     inherit helix;
     loadFlakeDevEnv = true;
     inherit sandboxSshDir openssh;
@@ -188,6 +189,7 @@ let
         [
           (subpath "$HOME/Desktop")
           (subpath "$HOME/Downloads")
+          (subpath "$HOME/Library/Application Support/rex/uploads")
         ]
         ++ lib.optionals (workspaceDir != null) [ (subpath workspaceDir) ]
       ))
@@ -312,37 +314,16 @@ let
     } // lib.optionalAttrs (jira != null) { JIRA_LOGIN_EMAIL = jira.email; }
       // chrome.chromeEnvVars;
     preSandboxHook = ''
-      # Per-scope pass store (v2): stage this dir's grants and bring its
-      # agent up. Runs for EVERY launch; a dir without grants gets an empty store.
-      ${sandboxPass.pass-sandbox}/bin/pass-sandbox scope prepare --for "$PROJECT_DIR" >/dev/null 2>&1 || true
-
-      # Most provider credentials are left to Pi itself (persisted under
-      # $CFG_DIR). Local-server and EAE credentials are injected here.
-
-      # Claude Code (spawned by pi-claude-bridge) authenticates with the same
-      # OAuth token claude-sandbox uses. Pulled from pass here — outside the
-      # sandbox, where gpg/pass can reach the host password store — and passed
-      # in via ENV_ARGS, so the sandboxed `claude` subprocess needs no
-      # Keychain/~/.claude access. Silent when unavailable: Claude Code then
-      # reports its own "not logged in" error instead of hanging. The two
-      # decrypts are independent; run them concurrently.
-      exec {oauth_fd}< <(pass show claude/oauth-token 2>/dev/null || true)
-      exec {pg_fd}< <(pass show eae-db-password 2>/dev/null || true)
-      CLAUDE_CODE_OAUTH_TOKEN="$(cat <&$oauth_fd)"
-      PGPASSWORD="$(cat <&$pg_fd)"
-      exec {oauth_fd}<&- {pg_fd}<&-
-      if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
-        ENV_ARGS+=("CLAUDE_CODE_OAUTH_TOKEN=$CLAUDE_CODE_OAUTH_TOKEN")
+      if [ "''${PI_TIMING:-}" = "1" ]; then
+        launch_step "[pi] PI_TIMING=1 forwarded; Pi startup timings print before the UI starts"
       fi
+
+      # Provider credentials are managed by Pi itself under $CFG_DIR.
 
       # jira: nothing injected at launch — the in-sandbox `jira` shim
       # resolves the token at call time and generates its config on first use.
       rm -f "$CFG_DIR/jira-config.yml"   # legacy token-bearing config cleanup
-
-      if [ -n "$PGPASSWORD" ]; then
-        ENV_ARGS+=("PGPASSWORD=$PGPASSWORD")
-      fi
-    '' + sandboxPass.ensureHook;
+    '' + sandboxPass.launchEnsureHook;
     logName = "pi-sandbox";
   };
 
@@ -363,6 +344,10 @@ let
     name = "pi-sandbox";
     runtimeInputs = [ chrome-ctl coreutils pane-watcher pane-status ];
     text = ''
+      launch_step() {
+        printf 'pi-sandbox: [outer] %s\n' "$*" >&2
+      }
+
       CHROME_ROOT="${chrome.chromeRoot}"
       export CHROME_ROOT
       CHROME_SOCKET="${chrome.chromeSocket}"
@@ -371,10 +356,13 @@ let
       export CHROME_IDLE_TIMEOUT
       AGENTS_DIR="$CHROME_ROOT/agents"
       mkdir -p "$AGENTS_DIR"
+      chrome_ensure_pid=""
 
       # Spawn the chrome-ctl daemon (host side) if needed. Non-fatal: pi still
       # starts; `chrome-ctl start` surfaces the error if the browser is needed.
-      chrome-ctl ensure || echo "pi-sandbox: warning: could not start chrome-ctl daemon" >&2
+      launch_step "[chrome] ensuring chrome-ctl daemon in background"
+      chrome-ctl ensure &
+      chrome_ensure_pid=$!
 
       # MCP server registry (see piMcpConfig above). Written as a real file,
       # not a store symlink, so it stays writable for whatever reads it.
@@ -382,10 +370,12 @@ let
       # instance exists.
       mkdir -p "${configDir}"
       install -m 644 ${piMcpConfig} "${configDir}/mcp.json"
+      launch_step "[mcp] wrote ${configDir}/mcp.json"
 
       # Register this instance; EXIT trap stops Chrome when none remain.
       AGENT_FILE="$(mktemp "$AGENTS_DIR/XXXXXX")"
       echo $$ > "$AGENT_FILE"
+      launch_step "[agent] registered wrapper pid $$"
       cleanup() {
         rm -f "$AGENT_FILE"
         remaining=0
@@ -400,6 +390,7 @@ let
           fi
         done
         if [ "$remaining" -eq 0 ]; then
+          [ -z "$chrome_ensure_pid" ] || wait "$chrome_ensure_pid" 2>/dev/null || true
           chrome-ctl stop all >/dev/null 2>&1 || {
             # Daemon unreachable — sweep pid files directly.
             for pf in "$CHROME_ROOT"/instances/*/chrome.pid "$CHROME_ROOT"/profiles/*/chrome.pid; do
@@ -427,6 +418,7 @@ let
       # --use-theme from the user comes later and wins (last one parsed).
       case "''${1:-}" in
         install|uninstall|remove|update|list|config|auth)
+          launch_step "[handoff] subcommand $1; exec pi-sandbox-inner"
           exec ${pi-sandbox-inner}/bin/pi-sandbox-inner "$@" ;;
         *)
           # The watcher must be unsandboxed to reach tmux or Rex, so it is
@@ -458,12 +450,15 @@ let
               else
                 ${pane-watcher-rex}/bin/pane-watcher-rex >"$pane_rdv/log" 2>&1 &
               fi
+              launch_step "[panes] started $pane_host watchers (rdv=$pane_rdv)"
             else
               echo "pi-sandbox: warning: split-pane editor and window label unavailable" >&2
               if [ -n "''${pane_rdv:-}" ]; then
                 rm -rf "$pane_rdv"
               fi
             fi
+          else
+            launch_step "[panes] no tmux/Rex host pane; skipping host watchers"
           fi
 
           # Not `exec`: the shell outlives the session so the EXIT trap above can
@@ -472,8 +467,10 @@ let
           trap 'exit 129' HUP
           trap 'exit 130' INT
           trap 'exit 143' TERM
+          launch_step "[handoff] starting pi-sandbox-inner (theme: ${if ambientTheme != null then ambientTheme else "default"})"
           status=0
           ${pi-sandbox-inner}/bin/pi-sandbox-inner ${themeArgs} "$@" || status=$?
+          launch_step "[cleanup] inner exited with status $status; running outer cleanup"
           exit "$status" ;;
       esac
     '';

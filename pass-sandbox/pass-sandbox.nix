@@ -32,10 +32,8 @@
 
 { lib, pkgs, writeShellApplication, writeText, pass, gnupg, coreutils, gawk, openssh, gh
 , pinentryTerminal ? pkgs.pinentry-tty       # draws in the prompt pane (tmux or Rex)
-, pinentryFallback ?
-    (if pkgs.stdenv.isDarwin then pkgs.pinentry_mac else pinentryTerminal)
-  # the one not drawn in a pane: macOS's GUI dialog, a terminal elsewhere
-, guiFirst ? pkgs.stdenv.isDarwin            # ask pinentryFallback before any pane
+, pinentryFallback ? pinentryTerminal      # no GUI: a terminal on the asking tty
+, guiFirst ? false                          # legacy opt-in for callers that supply a GUI backend
 , pinentryPaneSize ? "35%"                   # that pane's size, as tmux split-window -l takes it
 }:
 
@@ -2347,6 +2345,12 @@ EOF
     ${pass-sandbox}/bin/pass-sandbox scope refresh >/dev/null 2>&1 || true
   '';
 
+  launchEnsureHook = ''
+    launch_step "[secrets] refreshing scope agent configuration (5s cap)"
+    timeout --kill-after=1s 5s ${pass-sandbox}/bin/pass-sandbox scope refresh --for "$PROJECT_DIR" >/dev/null 2>&1 || true
+    launch_step "[secrets] scope agent configuration step finished"
+  '';
+
   # Standalone host binary for manual runs (e.g. re-launching the agent after
   # a reboot when no sandbox has launched yet).
   pass-sandbox-agent-start = writeShellApplication {
@@ -2521,7 +2525,7 @@ EOF
   # Forced whenever `rules` is used, which every harness does.
   rules = builtins.seq rulesChecked (sealedRules ++ openRules);
 in {
-  inherit pass-sandbox pass-sandbox-agent-start pass-shim gh-shim git-shim ssh-shim ensureHook rules scopeEnv;
+  inherit pass-sandbox pass-sandbox-agent-start pass-shim gh-shim git-shim ssh-shim ensureHook launchEnsureHook rules scopeEnv;
   sallyport = visibleBrowser.daemon;
   # The gate itself: for the launchd agent and the PATH entries the harnesses
   # put their wrappers behind.
