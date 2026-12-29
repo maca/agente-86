@@ -14,6 +14,7 @@
 #   configDir :: str,                   # shell expression, e.g. "$HOME/.sandbox/kimi"
 #   configDirEnvVar ? null,             # env var to set to configDir
 #   runtimeInputs ? [],                 # extra packages added to PATH inside sandbox
+#   priorityInputs ? [],                # security shims that must precede a flake's PATH
 #   extraEnvVars ? {},                  # attrset NAME -> shell expression for static env vars
 #   dynamicEnvPrefixes ? [],            # collect host env vars starting with these prefixes
 #   extraArgs ? [],                     # extra args passed after the binary
@@ -40,6 +41,7 @@
 , binary ? "${package}/bin/${package.meta.mainProgram or package.pname}"
 , configDir, configDirEnvVar ? null
 , runtimeInputs ? []
+, priorityInputs ? []
 , extraEnvVars ? {}
 , dynamicEnvPrefixes ? []
 , extraArgs ? []
@@ -60,17 +62,9 @@
 let
   sbpl = import ./sbpl.nix { inherit lib; };
 
-  # The flake dev shell is a convenience, so evaluating it must never hold the
-  # launch. Left alone, nix spends minutes retrying an unreachable binary cache
-  # — five attempts per URL, each waiting out its own connect timeout — and the
-  # agent starts only after that silence. The store-only attempt is the steady
-  # state (every input already fetched); the network attempt is for the case
-  # where something genuinely has to be fetched, and its short connect timeout
-  # is what makes a machine with no route to the internet fail on its own
-  # instead of being cut off by `timeout`. Both are coreutils timeouts, on PATH
-  # through runtimeInputs.
-  devEnvOfflineTimeout = "20";
-  devEnvTimeout = "45";
+  flakeEnv = import ./flake-env.nix {
+    inherit writeShellApplication coreutils gnugrep findutils gnutar git jq nix;
+  };
 
   # `nixbin` — name -> /nix/store resolver for agents inside the sandbox.
   # Home-manager tools land in /etc/profiles/per-user/<user>/bin, which is
@@ -134,7 +128,7 @@ let
   # wrapper at all — then this module's convenience wrappers, then the stock
   # tools. openssh belongs to the last group precisely so that its own `ssh`
   # cannot shadow a harness shim.
-  allRuntimeInputs = runtimeInputs
+  allRuntimeInputs = priorityInputs ++ runtimeInputs
     ++ lib.optional (sshShim != null) sshShim
     ++ lib.optional (sshWrapper != null) sshWrapper
     ++ lib.optional (jiraShim != null) jiraShim
@@ -142,12 +136,13 @@ let
     ++ lib.optional (helix != null) helix
     ++ lib.optional (sandboxSshDir != null) openssh;
   runtimePath = lib.makeBinPath allRuntimeInputs;
+  priorityPath = lib.makeBinPath (priorityInputs ++ lib.optional (sshShim != null) sshShim);
 
   dynamicPrefixGrep =
     if dynamicEnvPrefixes == [ ] then
       "true"
     else
-      lib.concatStringsSep " || " (map (p: "env | grep '^${p}'") dynamicEnvPrefixes);
+      "env | grep -E '${lib.concatStringsSep "|" (map (p: "^${p}") dynamicEnvPrefixes)}'";
 
   # ── Deny-default Seatbelt profile ────────────────────────────────────────
   # Shell variables ($PROJECT_DIR, $CFG_DIR, $HOME, $MY_TTY, $SANDBOX_TMP)
@@ -347,6 +342,10 @@ in
 writeShellApplication {
   inherit name;
   text = ''
+    launch_step() {
+      printf '%s: %s\n' "${logName}" "$*" >&2
+    }
+
     PROJECT_DIR="$(pwd)"
     CFG_DIR="${configDir}"
     mkdir -p "$CFG_DIR"
@@ -364,7 +363,9 @@ writeShellApplication {
     PASS_GATE_CTL_SOCK="$HOME/.pass-sandbox/scopes/unscoped/gate/ctl.sock"
     PASS_GATE_SSH_SOCK="$HOME/.pass-sandbox/scopes/unscoped/gate/ssh.sock"
     PASS_SANDBOX_SCOPE_KEY=""
+    launch_step "[scope] resolving per-directory pass scope"
     ${scopeEnv}
+    launch_step "[scope] key=''${PASS_SANDBOX_SCOPE_KEY:-unscoped} dir=''${PASS_SCOPE_DIR:-$PROJECT_DIR}"
 
     # Optional explicit flake devShell location (see loadFlakeDevEnv below):
     # host env AGENT_FLAKE_DIR=<dir with flake.nix> overrides the upward walk
@@ -451,7 +452,11 @@ writeShellApplication {
       echo "${logName}: sandbox profile dumped to $SANDBOX_DUMP_PROFILE" >&2
     fi
 
-    echo "${logName}: project=$PROJECT_DIR (deny-default)" >&2
+    launch_step "[profile] project=$PROJECT_DIR sandbox_tmp=$SANDBOX_TMP"
+    if [ "$GIT_COMMON_DIR" != "/nonexistent-git-common-dir" ]; then
+      launch_step "[profile] linked git worktree: common=$GIT_COMMON_DIR main=$GIT_MAIN_TREE"
+    fi
+    launch_step "[profile] Seatbelt profile ready (deny-default): $SANDBOX_PROFILE"
 
     # Build the environment inside the wrapper so a pre-sandbox hook can append
     # values before we scrub and re-export for the sandboxed process.
@@ -497,28 +502,14 @@ writeShellApplication {
       PASS_SANDBOX_INSIDE="1"
     )
 
+    launch_step "[secrets] running host credential and scope hooks (pass/pinentry may prompt)"
     ${preSandboxHook}
+    launch_step "[secrets] host credential and scope hooks finished"
 
     ${lib.optionalString loadFlakeDevEnv ''
-    # Load the project's flake devShell environment (PATH + exported vars) so
-    # binaries like `run`, `stop`, `database` are available inside the sandbox.
-    # Uses `nix print-dev-env` which evaluates the devShell derivation WITHOUT
-    # running shellHook, so interactive side-effects (npm install, exec zsh) never fire.
-    #
-    # Default discovery is upward: flake.nix commonly lives above $PROJECT_DIR
-    # (agent launched from a monorepo subdirectory, a submodule checkout, a
-    # service folder, etc.) — walk up looking for it. Bounded by $HOME (not by
-    # git toplevel: a submodule directory is its own git repo, so `git rev-parse
-    # --show-toplevel` would stop the walk right where it starts).
-    #
-    # AGENT_FLAKE_DIR (host env, canonicalized near the top of this script)
-    # overrides discovery: point it at any flake, e.g. one that lives in a
-    # subdirectory of the launch dir, which the upward walk never reaches.
-    # Falls back to the walk when unset or invalid.
     FLAKE_DIR=""
     if [ -n "$AGENT_FLAKE_DIR" ] && [ -f "$AGENT_FLAKE_DIR/flake.nix" ]; then
       FLAKE_DIR="$AGENT_FLAKE_DIR"
-      echo "${logName}: loading flake dev shell from $FLAKE_DIR (AGENT_FLAKE_DIR)" >&2
     fi
     if [ -z "$FLAKE_DIR" ]; then
       search_dir="$PROJECT_DIR"
@@ -536,154 +527,29 @@ writeShellApplication {
     fi
 
     if [ -n "$FLAKE_DIR" ]; then
-      PATH="/nix/var/nix/profiles/default/bin:$HOME/.nix-profile/bin:$HOME/.local/state/nix/profile/bin:$PATH"
-      export XDG_CACHE_HOME="$CFG_DIR/nix-cache"
-      if command -v nix >/dev/null 2>&1; then
-        # print-dev-env costs seconds even warm; offline it can sit out a
-        # minute of timeouts before the agent starts. Keyed by exactly what
-        # git+file:// sees (HEAD + tracked working-tree diff); store paths are
-        # re-checked at read because of GC.
-        flake_env_cache_valid() {
-          local p
-          while IFS= read -r p; do
-            [ -e "$p" ] || return 1
-          done < <(grep -o '/nix/store/[a-z0-9]\{32\}-[^"\\ :$]*' "$1" 2>/dev/null | sort -u)
-        }
-        FLAKE_JSON="$(mktemp /private/tmp/${name}-flake.XXXXXX)"
-        FLAKE_CACHE_DIR="$XDG_CACHE_HOME/flake-env"
-        mkdir -p "$FLAKE_CACHE_DIR"
-        FLAKE_CACHE=""
-        FLAKE_DIRHASH=""
-        if git -C "$FLAKE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-          FLAKE_DIRHASH="$(printf '%s' "$FLAKE_DIR" | sha256sum | cut -c1-12)"
-          FLAKE_KEY="$( { git -C "$FLAKE_DIR" rev-parse HEAD 2>/dev/null || :; git -C "$FLAKE_DIR" diff HEAD 2>/dev/null || :; } | sha256sum | cut -d' ' -f1)"
-          FLAKE_CACHE="$FLAKE_CACHE_DIR/$FLAKE_DIRHASH-''${FLAKE_KEY:0:16}.json"
-        fi
-        # /usr/bin/stat by absolute path: a GNU-shadowing PATH would misparse -f.
-        flake_env_entries() {
-          local f
-          for f in "$FLAKE_CACHE_DIR/$FLAKE_DIRHASH"-*.json; do
-            [ -e "$f" ] || continue
-            /usr/bin/stat -f '%m %N' "$f"
-          done | sort -rn | cut -d' ' -f2-
-        }
-        if [ -n "$FLAKE_CACHE" ] && [ -f "$FLAKE_CACHE" ] && flake_env_cache_valid "$FLAKE_CACHE"; then
-          cp "$FLAKE_CACHE" "$FLAKE_JSON"
-          echo "${logName}: flake dev shell from cache" >&2
-        else
-          echo "${logName}: loading flake dev shell from $FLAKE_DIR" >&2
-          # git+file:// reads only git-tracked files — avoids copying the working
-          # tree, so Unix sockets and other non-regular files cause no errors.
-          if ! timeout ${devEnvOfflineTimeout} nix print-dev-env --offline \
-              "git+file://$FLAKE_DIR" --json \
-              >"$FLAKE_JSON" 2>"$SANDBOX_TMP/flake-err.log"; then
-            # Offline, the online attempt would only sit out its connect timeouts.
-            if /usr/bin/nc -G 2 -z cache.nixos.org 443 2>/dev/null; then
-              timeout ${devEnvTimeout} nix print-dev-env --option connect-timeout 2 \
-                "git+file://$FLAKE_DIR" --json \
-                >"$FLAKE_JSON" 2>"$SANDBOX_TMP/flake-err.log" \
-                || true
-            else
-              echo "${logName}: no network; skipping online dev-shell eval" >&2
-            fi
-          fi
-          if [ -s "$FLAKE_JSON" ] && [ -n "$FLAKE_CACHE" ]; then
-            cp "$FLAKE_JSON" "$FLAKE_CACHE.tmp"
-            mv "$FLAKE_CACHE.tmp" "$FLAKE_CACHE"
-            flake_env_entries | tail -n +4 | while IFS= read -r old; do rm -f "$old"; done
-          fi
-        fi
-        # A flake outside any git repo is the one case git+file:// cannot serve,
-        # so that — not "the evaluation failed" — is when to copy the tree.
-        # Copying is minutes of I/O in a repo this size, and it cannot fix what
-        # a failed evaluation of a repo flake actually is: a missing input, an
-        # eval error, or no network.
-        if [ ! -s "$FLAKE_JSON" ] \
-           && ! git -C "$FLAKE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-          # Copy the whole flake tree (regular files + symlinks) so relative
-          # imports like ./nix/foo.nix resolve — the old two-file copy broke
-          # them. .git and node_modules are pruned (bloat, never imported by
-          # a flake.nix); sockets/fifos are dropped because `path:` errors on
-          # non-regular files. Degenerate trees fall back to just the two files.
-          FLAKE_JSON="$(mktemp /private/tmp/${name}-flake.XXXXXX)"
-          CLEAN_DIR="$(mktemp -d /private/tmp/${name}-clean.XXXXXX)"
-          LIST_FILE="$(mktemp /private/tmp/${name}-filelist.XXXXXX)"
-          ARCHIVE="$(mktemp /private/tmp/${name}-tree.XXXXXX.tar)"
-          if ( cd "$FLAKE_DIR" && \
-               find . \( -name .git -o -name node_modules \) -prune -o \
-                 \( -type f -o -type l \) -print0 ) > "$LIST_FILE" 2>/dev/null \
-             && tar -C "$FLAKE_DIR" --null -T "$LIST_FILE" -cf "$ARCHIVE" 2>/dev/null \
-             && tar -C "$CLEAN_DIR" -xf "$ARCHIVE" 2>/dev/null; then
-            timeout ${devEnvTimeout} nix print-dev-env "path:$CLEAN_DIR" --json \
-              >"$FLAKE_JSON" 2>>"$SANDBOX_TMP/flake-err.log" || true
-          else
-            cp "$FLAKE_DIR/flake.nix" "$CLEAN_DIR/" 2>/dev/null || true
-            [ -f "$FLAKE_DIR/flake.lock" ] && cp "$FLAKE_DIR/flake.lock" "$CLEAN_DIR/"
-            timeout ${devEnvTimeout} nix print-dev-env "path:$CLEAN_DIR" --json \
-              >"$FLAKE_JSON" 2>>"$SANDBOX_TMP/flake-err.log" || true
-          fi
-          rm -f "$LIST_FILE" "$ARCHIVE"
-          rm -rf "$CLEAN_DIR"
-        fi
-        # A stale env beats none when eval fails; the devShell changes far
-        # less often than the tree.
-        if [ ! -s "$FLAKE_JSON" ] && [ -n "$FLAKE_DIRHASH" ]; then
-          while IFS= read -r stale; do
-            if flake_env_cache_valid "$stale"; then
-              cp "$stale" "$FLAKE_JSON"
-              echo "${logName}: warning: dev shell eval failed; using an earlier cached env" >&2
-              break
-            fi
-          done < <(flake_env_entries)
-        fi
-        if [ -s "$FLAKE_JSON" ]; then
-          # NUL-delimited NAME=VALUE records so values with newlines survive.
-          # -j not -r: -r also appends its own newline per result, which would
-          # corrupt the next varname with a leading newline (e.g. PATH never matches).
-          FLAKE_VARS="$(mktemp /private/tmp/${name}-vars.XXXXXX)"
-          # An unguarded jq abort (unloadable libjq, non-JSON from a failed
-          # eval) kills the whole session under errexit.
-          if jq -j '
-            .variables | to_entries[] |
-              if .value.type == "exported" and (.value.value | type) == "string" then
-                "\(.key)=\(.value.value)\u0000"
-              elif .value.type == "array" and (.value.value | type) == "array" then
-                "\(.key)=\(.value.value | join(":"))\u0000"
-              else
-                empty
-              end
-          ' "$FLAKE_JSON" >"$FLAKE_VARS" 2>"$SANDBOX_TMP/flake-parse.log"; then
-            FLAKE_EXTRA_ARGS=()
-            FLAKE_PATH=""
-            while IFS= read -r -d ''' entry; do
-              varname="''${entry%%=*}"
-              varvalue="''${entry#*=}"
-              case "$varname" in
-                ${protectedEnvNames}) ;;
-                PATH) FLAKE_PATH="$varvalue" ;;
-                *) FLAKE_EXTRA_ARGS+=("$varname=$varvalue") ;;
-              esac
-            done <"$FLAKE_VARS"
-            if [ -n "$FLAKE_PATH" ]; then
-              FLAKE_EXTRA_ARGS+=("PATH=$FLAKE_PATH:${runtimePath}:/usr/bin:/bin:/usr/sbin:/sbin")
-            fi
-            ENV_ARGS+=("''${FLAKE_EXTRA_ARGS[@]}")
-            echo "${logName}: flake dev shell loaded" >&2
-          else
-            echo "${logName}: warning: could not parse flake dev shell env" >&2
-            head -n 2 "$SANDBOX_TMP/flake-parse.log" >&2 2>/dev/null || true
-            head -c 200 "$FLAKE_JSON" >&2 2>/dev/null || true
-            echo >&2
-          fi
-          rm -f "$FLAKE_VARS"
-        else
-          echo "${logName}: warning: could not evaluate flake dev shell" >&2
-          [ -s "$SANDBOX_TMP/flake-err.log" ] && cat "$SANDBOX_TMP/flake-err.log" >&2
-        fi
-        rm -f "$FLAKE_JSON"
-      else
-        echo "${logName}: flake.nix found but nix not on PATH; skipping" >&2
+      launch_step "[flake] using flake dir: $FLAKE_DIR"
+      FLAKE_ENV_FILE="$(mktemp "$SANDBOX_TMP/flake-env.XXXXXX")"
+      ${flakeEnv}/bin/agent-flake-env load --config-dir "$CFG_DIR" \
+        --flake-dir "$FLAKE_DIR" --log-name "${logName}" > "$FLAKE_ENV_FILE"
+      FLAKE_EXTRA_ARGS=()
+      FLAKE_PATH=""
+      while IFS= read -r -d ''' entry; do
+        varname="''${entry%%=*}"
+        varvalue="''${entry#*=}"
+        case "$varname" in
+          ${protectedEnvNames}) ;;
+          PATH) FLAKE_PATH="$varvalue" ;;
+          *) FLAKE_EXTRA_ARGS+=("$varname=$varvalue") ;;
+        esac
+      done < "$FLAKE_ENV_FILE"
+      rm -f "$FLAKE_ENV_FILE"
+      if [ -n "$FLAKE_PATH" ]; then
+        FLAKE_EXTRA_ARGS+=("PATH=${priorityPath}:$FLAKE_PATH:${runtimePath}:/usr/bin:/bin:/usr/sbin:/sbin")
       fi
+      ENV_ARGS+=("''${FLAKE_EXTRA_ARGS[@]}")
+      launch_step "[flake] cached devShell environment merged into launch env"
+    else
+      launch_step "[flake] no flake.nix found walking up from $PROJECT_DIR; skipping devShell"
     fi
     ''}
 
@@ -711,10 +577,12 @@ writeShellApplication {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
+    launch_step "[env] environment assembled (''${#ENV_ARGS[@]} entries); entering sandbox-exec"
     status=0
     /usr/bin/sandbox-exec -f "$SANDBOX_PROFILE" \
       /usr/bin/env -i "''${ENV_ARGS[@]}" \
       ${binary} ${lib.escapeShellArgs extraArgs} "$@" || status=$?
+    launch_step "[exit] sandboxed process exited with status $status"
     exit "$status"
   '';
 }
