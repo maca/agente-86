@@ -84,7 +84,8 @@ writeShellApplication {
           else empty end
       ' "$1" > "$2" || return 1
       tr '\0' '\n' < "$2" \
-        | grep -o '/nix/store/[a-z0-9]\{32\}-[^"\\ :$]*' \
+        | grep -o '/nix/store/[a-z0-9]\{32\}-[^"\\ :$=]*' \
+        | grep -v '^/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-' \
         | sort -u > "$3" || true
     }
 
