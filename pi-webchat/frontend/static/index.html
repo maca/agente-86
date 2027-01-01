@@ -56,11 +56,11 @@
         document.addEventListener('touchcancel', finish, { passive: true });
       }());
     </script>
-    <link rel="stylesheet" href="styles.css?v=15">
+    <link rel="stylesheet" href="styles.css?v=16">
   </head>
   <body>
     <div id="main"></div>
-    <script src="main.js?v=15"></script>
+    <script src="main.js?v=16"></script>
     <script>
       // The bearer token lives in sessionStorage: it survives a reload, not the
       // tab. EventSource cannot send it, so the stream is read with fetch. The
@@ -762,21 +762,30 @@
       }());
     </script>
     <script>
-      // Show the jump arrow until the feed is at its end.
+      // Follow the end of the feed while streaming; show the jump arrow when away.
       (function () {
         var button = document.getElementById('scroll-bottom');
         if (!button) return;
         var feed = null;
+        var stick = true;
         var queued = false;
+        function distance() {
+          return feed ? feed.scrollHeight - feed.scrollTop - feed.clientHeight : 0;
+        }
+        function showArrow() {
+          button.hidden = !feed || distance() <= 80;
+        }
+        function bindFeed() {
+          var next = document.querySelector('.main');
+          if (next === feed) return;
+          feed = next;
+          stick = true;
+        }
         function update() {
           queued = false;
-          var next = document.querySelector('.main');
-          if (next !== feed) {
-            feed = next;
-            if (feed) feed.addEventListener('scroll', queue, { passive: true });
-          }
-          var away = feed && feed.scrollHeight - feed.scrollTop - feed.clientHeight > 80;
-          button.hidden = !away;
+          bindFeed();
+          if (feed && stick) feed.scrollTop = feed.scrollHeight;
+          showArrow();
         }
         function queue() {
           if (queued) return;
@@ -790,16 +799,22 @@
           var active = document.activeElement;
           if (active && active.classList && active.classList.contains('composer-input')) {
             event.preventDefault();
+            stick = true;
             toBottom();
           }
         });
         button.addEventListener('click', function (event) {
           event.preventDefault();
+          stick = true;
           toBottom();
         });
+        document.addEventListener('scroll', function (event) {
+          if (!feed || event.target !== feed) return;
+          stick = distance() <= 80;
+          showArrow();
+        }, { passive: true, capture: true });
         window.addEventListener('resize', queue);
         document.addEventListener('input', queue);
-        document.addEventListener('scroll', queue, { passive: true, capture: true });
         if (window.visualViewport) window.visualViewport.addEventListener('resize', queue);
         new MutationObserver(queue).observe(document.body, { childList: true, subtree: true, characterData: true });
         update();
