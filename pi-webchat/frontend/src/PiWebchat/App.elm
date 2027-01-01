@@ -147,6 +147,8 @@ type Msg
     | ConfirmDelete String
     | DeleteFinished String (Result String ())
     | AuthMsg Auth.Msg
+    | PasskeyRegister
+    | PasskeyResult Decode.Value
     | AuthRequired
     | SessionExpired
     | SignOut
@@ -521,6 +523,20 @@ update msg model =
                     , Cmd.none
                     )
 
+        AuthMsg Auth.PasskeyLogin ->
+            ( model, Ports.passkeyRequest (Encode.object [ ( "action", Encode.string "login" ) ]) )
+
+        PasskeyRegister ->
+            ( { model
+                | drawerOpen = False
+                , notice = Just { level = Protocol.NoticeInfo, text = "Waiting for the Android fingerprint prompt…" }
+              }
+            , Ports.passkeyRequest (Encode.object [ ( "action", Encode.string "register" ) ])
+            )
+
+        PasskeyResult value ->
+            handlePasskeyResult value model
+
         AuthMsg authMsg ->
             let
                 ( auth, cmd, issued ) =
@@ -579,6 +595,66 @@ closeOverlay overlay model =
                     Files.update Files.CloseViewer model.files
             in
             ( { model | files = files }, Cmd.map FilesMsg cmd )
+
+        _ ->
+            ( model, Cmd.none )
+
+
+handlePasskeyResult : Decode.Value -> Model -> ( Model, Cmd Msg )
+handlePasskeyResult value model =
+    let
+        text field =
+            Decode.decodeValue (Decode.field field Decode.string) value
+                |> Result.toMaybe
+
+        ok =
+            Decode.decodeValue (Decode.field "ok" Decode.bool) value
+                |> Result.withDefault False
+
+        action =
+            text "action"
+    in
+    case action of
+        Just "login" ->
+            if ok then
+                case text "token" of
+                    Just issued ->
+                        let
+                            ( auth, authCmd, issuedToken ) =
+                                Auth.update (Auth.LoggedIn (Ok issued)) model.auth
+
+                            ( ready, durableCmd ) =
+                                maybeCheckDurable { model | auth = auth }
+                        in
+                        ( ready
+                        , Cmd.batch
+                            [ Cmd.map AuthMsg authCmd
+                            , durableCmd
+                            , case issuedToken of
+                                Just bearer ->
+                                    Ports.sessionToken (Just bearer)
+
+                                Nothing ->
+                                    Cmd.none
+                            ]
+                        )
+
+                    Nothing ->
+                        ( setNotice Protocol.NoticeError "Passkey login returned no token." model, Cmd.none )
+
+            else
+                let
+                    ( auth, _, _ ) =
+                        Auth.update (Auth.PasskeyFailed (Maybe.withDefault "Fingerprint unlock failed." (text "error"))) model.auth
+                in
+                ( { model | auth = auth }, Cmd.none )
+
+        Just "register" ->
+            if ok then
+                ( setNotice Protocol.NoticeInfo "Fingerprint passkey added." model, Cmd.none )
+
+            else
+                ( setNotice Protocol.NoticeError ("Could not add fingerprint: " ++ Maybe.withDefault "unknown error" (text "error")) model, Cmd.none )
 
         _ ->
             ( model, Cmd.none )
@@ -2663,6 +2739,12 @@ drawerActions model =
            )
         ++ (if Auth.canSignOut model.auth then
                 [ button
+                    [ class "button drawer-action passkey-action"
+                    , attribute "type" "button"
+                    , onClick PasskeyRegister
+                    ]
+                    [ text "Add fingerprint" ]
+                , button
                     [ class "button drawer-action drawer-sign-out"
                     , attribute "type" "button"
                     , onClick SignOut

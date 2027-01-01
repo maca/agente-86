@@ -1,7 +1,7 @@
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createConnection, createServer as createNetServer, type Socket } from "node:net";
 import { chmod, lstat, mkdir, readFile, rm } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   allCapabilities,
@@ -43,6 +43,7 @@ import { LoginLimiter, parsePasswordHash, SessionTable, verifyPassword, type Pas
 import { FileTransfers } from "./daemon-files.ts";
 import { DownloadTickets, validDownloadId } from "./download-tickets.ts";
 import { UploadError, UploadStore } from "./uploads.ts";
+import { PasskeyService } from "./passkeys.ts";
 
 export { MAX_FIELD_CHARS, MAX_FRAME_BYTES, MAX_MESSAGES_PER_SESSION };
 export const MAX_QUEUE_ITEMS = 100;
@@ -569,6 +570,8 @@ export interface DaemonOptions {
   /** A `scrypt$…` hash line; with neither this nor passwordFile the UI is unauthenticated. */
   passwordHash?: string;
   passwordFile?: string;
+  /** Stored WebAuthn credentials; defaults next to the extension socket. */
+  passkeysFile?: string;
   sessionIdleMs?: number;
   sessionMaxAgeMs?: number;
   /** How often expired sessions are dropped and their streams closed. */
@@ -637,6 +640,19 @@ async function resolvePassword(options: DaemonOptions): Promise<PasswordHash | u
     }
   }
   return options.passwordHash === undefined ? undefined : parsePasswordHash(options.passwordHash);
+}
+
+function requestOrigin(request: IncomingMessage): string | undefined {
+  const host = request.headers.host;
+  if (!host) return undefined;
+  const forwarded = request.headers["x-forwarded-proto"];
+  const header = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  const proto = header?.split(",")[0].trim() || "http";
+  return `${proto}://${host}`;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function probeSocket(sockPath: string): Promise<boolean> {
@@ -804,6 +820,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
   if (listenSocket !== undefined && listenSocket === sockPath) throw new Error("listen socket must differ from the extension socket");
   const staticDir = options.staticDir ?? resolve("frontend/static");
   const password = await resolvePassword(options);
+  const passkeys = password
+    ? await PasskeyService.open({
+      file: options.passkeysFile ?? join(dirname(sockPath), "passkeys.json"),
+      rpName: "pi-webchat",
+    })
+    : undefined;
   const sessions = new SessionTable({ idleMs: options.sessionIdleMs, maxAgeMs: options.sessionMaxAgeMs });
   const limiter = new LoginLimiter({ baseDelayMs: options.loginBackoffMs });
   let loginInFlight = false;
@@ -1208,6 +1230,132 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     }
   }
 
+  function passkeyHeaders(): Record<string, string> {
+    return { "cache-control": "no-store" };
+  }
+
+  function passkeyRequestAllowed(request: IncomingMessage, response: ServerResponse): boolean {
+    if (!/^application\/json\b/i.test(request.headers["content-type"] ?? "") || !sameOrigin(request)) {
+      json(response, 403, { ok: false, error: "cross-origin or non-JSON passkey request refused" }, passkeyHeaders());
+      return false;
+    }
+    return true;
+  }
+
+  async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+    const parsed: unknown = JSON.parse(await body(request));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid JSON body");
+    return parsed as Record<string, unknown>;
+  }
+
+  async function handlePasskeyStatus(response: ServerResponse): Promise<void> {
+    json(response, 200, {
+      enabled: passkeys !== undefined,
+      registered: passkeys?.hasCredentials() ?? false,
+    }, passkeyHeaders());
+  }
+
+  async function handlePasskeyLoginBegin(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (!passkeys) {
+      json(response, 404, { ok: false, error: "passkeys are not enabled" }, passkeyHeaders());
+      return;
+    }
+    if (!passkeyRequestAllowed(request, response)) return;
+    const origin = requestOrigin(request);
+    if (!origin) {
+      json(response, 400, { ok: false, error: "missing request host" }, passkeyHeaders());
+      return;
+    }
+    const wait = limiter.retryAfter();
+    if (wait > 0 || loginInFlight) {
+      json(response, 429, { ok: false, error: "too many attempts; try again later" }, { ...passkeyHeaders(), "retry-after": String(Math.max(1, Math.ceil(wait / 1000))) });
+      return;
+    }
+    try {
+      json(response, 200, passkeys.loginOptions(origin), passkeyHeaders());
+    } catch (error) {
+      json(response, 400, { ok: false, error: errorMessage(error) }, passkeyHeaders());
+    }
+  }
+
+  async function handlePasskeyLoginFinish(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (!passkeys) {
+      json(response, 404, { ok: false, error: "passkeys are not enabled" }, passkeyHeaders());
+      return;
+    }
+    if (!passkeyRequestAllowed(request, response)) return;
+    const wait = limiter.retryAfter();
+    if (wait > 0 || loginInFlight) {
+      json(response, 429, { ok: false, error: "too many attempts; try again later" }, { ...passkeyHeaders(), "retry-after": String(Math.max(1, Math.ceil(wait / 1000))) });
+      return;
+    }
+    loginInFlight = true;
+    try {
+      let credential: unknown;
+      try {
+        credential = (await readJsonBody(request)).credential;
+      } catch {
+        credential = undefined;
+      }
+      const origin = requestOrigin(request);
+      if (!origin || credential === undefined) {
+        limiter.failed();
+        json(response, 400, { ok: false, error: "invalid passkey assertion" }, passkeyHeaders());
+        return;
+      }
+      try {
+        await passkeys.finishLogin(origin, credential);
+      } catch (error) {
+        limiter.failed();
+        json(response, 401, { ok: false, error: errorMessage(error) }, passkeyHeaders());
+        return;
+      }
+      limiter.succeeded();
+      json(response, 200, sessions.create(), passkeyHeaders());
+    } finally {
+      loginInFlight = false;
+    }
+  }
+
+  async function handlePasskeyRegisterBegin(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (!passkeys) {
+      json(response, 404, { ok: false, error: "passkeys are not enabled" }, passkeyHeaders());
+      return;
+    }
+    if (!passkeyRequestAllowed(request, response)) return;
+    const origin = requestOrigin(request);
+    if (!origin) {
+      json(response, 400, { ok: false, error: "missing request host" }, passkeyHeaders());
+      return;
+    }
+    try {
+      json(response, 200, passkeys.registrationOptions(origin), passkeyHeaders());
+    } catch (error) {
+      json(response, 400, { ok: false, error: errorMessage(error) }, passkeyHeaders());
+    }
+  }
+
+  async function handlePasskeyRegisterFinish(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (!passkeys) {
+      json(response, 404, { ok: false, error: "passkeys are not enabled" }, passkeyHeaders());
+      return;
+    }
+    if (!passkeyRequestAllowed(request, response)) return;
+    const origin = requestOrigin(request);
+    if (!origin) {
+      json(response, 400, { ok: false, error: "missing request host" }, passkeyHeaders());
+      return;
+    }
+    try {
+      const input = await readJsonBody(request);
+      const name = typeof input.name === "string" ? input.name : "Android device";
+      const credential = await passkeys.finishRegistration(origin, input.credential, name);
+      json(response, 200, { ok: true, credential: { id: credential.id, name: credential.name } }, passkeyHeaders());
+    } catch (error) {
+      json(response, 400, { ok: false, error: errorMessage(error) }, passkeyHeaders());
+    }
+  }
+
   async function handleDownloadTicket(request: IncomingMessage, response: ServerResponse, token: string | undefined): Promise<void> {
     const headers = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
     if (!sameOrigin(request) || !/^application\/json\b/i.test(request.headers["content-type"] ?? "")) {
@@ -1284,6 +1432,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       return;
     }
 
+    if (request.method === "GET" && url.pathname === "/api/passkey/status") {
+      await handlePasskeyStatus(response);
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/passkey/login/begin") {
+      await handlePasskeyLoginBegin(request, response);
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/passkey/login/finish") {
+      await handlePasskeyLoginFinish(request, response);
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/api/login") {
       await handleLogin(request, response);
       return;
@@ -1319,6 +1482,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
 
     if (request.method === "POST" && url.pathname === "/api/upload") {
       await handleUpload(request, response, url);
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/passkey/register/begin") {
+      await handlePasskeyRegisterBegin(request, response);
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/passkey/register/finish") {
+      await handlePasskeyRegisterFinish(request, response);
       return;
     }
 

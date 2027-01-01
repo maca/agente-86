@@ -2964,3 +2964,15 @@ body[data-approval-offscreen="up"] .approval-jump::after {
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M12 20l7-7h-4V4H9v9H5z'/%3E%3C/svg%3E") center / contain no-repeat;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M12 20l7-7h-4V4H9v9H5z'/%3E%3C/svg%3E") center / contain no-repeat;
 }
+
+.login-passkey,
+.passkey-action {
+  display: none;
+}
+
+.android .login-passkey,
+.android .passkey-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}

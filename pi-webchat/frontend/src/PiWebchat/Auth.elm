@@ -26,7 +26,7 @@ daemon serves everyone, and the stream opening is what says so.
 import Dict
 import Html exposing (Html, button, div, form, h1, input, label, p, text)
 import Html.Attributes exposing (attribute, autofocus, class, disabled, for, id, type_, value)
-import Html.Events exposing (onInput, onSubmit)
+import Html.Events exposing (onClick, onInput, onSubmit)
 import Http
 import Json.Decode as Decode
 import Json.Encode as Encode
@@ -52,6 +52,8 @@ type alias Form =
 type Msg
     = PasswordChanged String
     | Submit
+    | PasskeyLogin
+    | PasskeyFailed String
     | LoggedIn (Result String String)
 
 
@@ -87,6 +89,9 @@ update msg auth =
 
         ( LoggedIn (Err err), SignedOut current ) ->
             ( SignedOut { current | busy = False, error = Just err, password = "" }, Cmd.none, Nothing )
+
+        ( PasskeyFailed err, SignedOut current ) ->
+            ( SignedOut { current | busy = False, error = Just err }, Cmd.none, Nothing )
 
         _ ->
             ( auth, Cmd.none, Nothing )
@@ -287,6 +292,13 @@ view auth =
                                 "Sign in"
                             )
                         ]
+                    , button
+                        [ class "button login-passkey"
+                        , type_ "button"
+                        , onClick PasskeyLogin
+                        , disabled current.busy
+                        ]
+                        [ text "Unlock with fingerprint" ]
                     ]
                 ]
 

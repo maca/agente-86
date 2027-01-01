@@ -7,6 +7,7 @@
     <script>
       // Text size is an app preference: pinch adjusts it instead of zooming the page.
       (function () {
+        if (/Android/i.test(navigator.userAgent) || /Android/i.test((navigator.userAgentData && navigator.userAgentData.platform) || '') || (/Linux/i.test(navigator.platform || '') && navigator.maxTouchPoints > 0) || (navigator.maxTouchPoints > 0 && window.matchMedia('(pointer: coarse)').matches)) document.documentElement.classList.add('android');
         var KEY = 'pi-webchat.fontScale';
         var MIN = 0.85;
         var MAX = 2.4;
@@ -56,11 +57,11 @@
         document.addEventListener('touchcancel', finish, { passive: true });
       }());
     </script>
-    <link rel="stylesheet" href="styles.css?v=23">
+    <link rel="stylesheet" href="styles.css?v=24">
   </head>
   <body>
     <div id="main"></div>
-    <script src="main.js?v=23"></script>
+    <script src="main.js?v=24"></script>
     <script>
       // The bearer token lives in sessionStorage: it survives a reload, not the
       // tab. EventSource cannot send it, so the stream is read with fetch. The
@@ -489,6 +490,125 @@
           } else if (command.action === 'reset') cancelFiles();
         });
         window.addEventListener('beforeunload', cancelFiles);
+
+        function passkeyB64ToBuffer(value) {
+          var base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+          while (base64.length % 4) base64 += '=';
+          var binary = atob(base64);
+          var bytes = new Uint8Array(binary.length);
+          for (var index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+          return bytes.buffer;
+        }
+
+        function passkeyBufferToB64(buffer) {
+          var bytes = new Uint8Array(buffer);
+          var binary = '';
+          for (var index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]);
+          return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        }
+
+        function passkeyOptions(options) {
+          var copy = Object.assign({}, options);
+          copy.challenge = passkeyB64ToBuffer(options.challenge);
+          if (options.user && options.user.id) {
+            copy.user = Object.assign({}, options.user, { id: passkeyB64ToBuffer(options.user.id) });
+          }
+          ['allowCredentials', 'excludeCredentials'].forEach(function (key) {
+            if (!Array.isArray(options[key])) return;
+            copy[key] = options[key].map(function (item) {
+              return Object.assign({}, item, { id: passkeyB64ToBuffer(item.id) });
+            });
+          });
+          return copy;
+        }
+
+        function passkeyAssertion(credential) {
+          var response = credential.response;
+          return {
+            id: credential.id,
+            rawId: passkeyBufferToB64(credential.rawId),
+            type: credential.type,
+            response: {
+              clientDataJSON: passkeyBufferToB64(response.clientDataJSON),
+              authenticatorData: passkeyBufferToB64(response.authenticatorData),
+              signature: passkeyBufferToB64(response.signature),
+              userHandle: response.userHandle ? passkeyBufferToB64(response.userHandle) : null,
+            },
+          };
+        }
+
+        function passkeyAttestation(credential) {
+          var response = credential.response;
+          return {
+            id: credential.id,
+            rawId: passkeyBufferToB64(credential.rawId),
+            type: credential.type,
+            authenticatorAttachment: credential.authenticatorAttachment || undefined,
+            response: {
+              clientDataJSON: passkeyBufferToB64(response.clientDataJSON),
+              attestationObject: passkeyBufferToB64(response.attestationObject),
+              transports: typeof response.getTransports === 'function' ? response.getTransports() : [],
+            },
+          };
+        }
+
+        async function passkeyPost(url, payload) {
+          var response = await fetch(url, {
+            method: 'POST',
+            headers: Object.assign(bearer(), { 'content-type': 'application/json' }),
+            body: JSON.stringify(payload),
+          });
+          var data = {};
+          try { data = await response.json(); } catch (error) {}
+          if (!response.ok || data.ok === false) {
+            throw new Error(data.error || ('Passkey request failed (HTTP ' + response.status + ')'));
+          }
+          return data;
+        }
+
+        async function runPasskey(action) {
+          if (!window.isSecureContext || !navigator.credentials || !window.PublicKeyCredential) {
+            throw new Error('This browser does not support fingerprint passkeys.');
+          }
+          if (PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) {
+            var available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+            if (!available) throw new Error('No fingerprint or screen lock is available on this device.');
+          }
+          var status = await fetch('/api/passkey/status', { cache: 'no-store' }).then(function (response) { return response.json(); });
+          if (!status.enabled) throw new Error('Passkeys are not enabled on this server.');
+          if (action === 'register') {
+            var creation = await passkeyPost('/api/passkey/register/begin', {});
+            var created = await navigator.credentials.create({ publicKey: passkeyOptions(creation) });
+            await passkeyPost('/api/passkey/register/finish', {
+              credential: passkeyAttestation(created),
+              name: 'Android fingerprint',
+            });
+            return { action: 'register', ok: true };
+          }
+          if (!status.registered) {
+            throw new Error('No fingerprint is set up yet. Sign in with your password, then add it from the session menu.');
+          }
+          var request = await passkeyPost('/api/passkey/login/begin', {});
+          var assertion = await navigator.credentials.get({ publicKey: passkeyOptions(request) });
+          var finished = await passkeyPost('/api/passkey/login/finish', {
+            credential: passkeyAssertion(assertion),
+          });
+          if (!finished.token) throw new Error('The server returned no session token.');
+          return { action: 'login', ok: true, token: finished.token };
+        }
+
+        app.ports.passkeyRequest.subscribe(function (request) {
+          var action = request && request.action === 'register' ? 'register' : 'login';
+          runPasskey(action).then(function (result) {
+            app.ports.passkeyResult.send(result);
+          }, function (error) {
+            app.ports.passkeyResult.send({
+              action: action,
+              ok: false,
+              error: error && error.message ? ((error.name && error.name !== 'Error' ? error.name + ': ' : '') + error.message) : String(error),
+            });
+          });
+        });
 
         connect();
         touch();

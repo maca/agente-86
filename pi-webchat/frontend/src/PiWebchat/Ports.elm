@@ -1,12 +1,13 @@
-port module PiWebchat.Ports exposing (sessionToken, fileRequest)
+port module PiWebchat.Ports exposing (sessionToken, fileRequest, passkeyRequest, passkeyResult)
 
 {-| Outgoing ports to the HTML shell.
 
 # Ports
 
-@docs sessionToken, fileRequest
+@docs sessionToken, fileRequest, passkeyRequest, passkeyResult
 -}
 
+import Json.Decode as Decode
 import Json.Encode as Encode
 
 
@@ -20,3 +21,11 @@ port sessionToken : Maybe String -> Cmd msg
 ticket. The token stays in the shell and is never part of this payload.
 -}
 port fileRequest : Encode.Value -> Cmd msg
+
+
+{-| Ask the shell to run a WebAuthn login or registration ceremony. -}
+port passkeyRequest : Encode.Value -> Cmd msg
+
+
+{-| The shell reports the ceremony outcome back to the application. -}
+port passkeyResult : (Decode.Value -> msg) -> Sub msg

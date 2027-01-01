@@ -19,6 +19,7 @@ import Browser
 import Json.Decode as Decode
 import PiWebchat.App as App
 import PiWebchat.Files as Files
+import PiWebchat.Ports as Ports
 
 
 {-| Create the browser element. -}
@@ -41,6 +42,7 @@ main =
                     , authRequired (\_ -> App.AuthRequired)
                     , fileEvent (App.FilesMsg << Files.PortEvent)
                     , overlayBack App.OverlayBack
+                    , Ports.passkeyResult App.PasskeyResult
                     ]
         , onUrlRequest = App.UrlRequested
         , onUrlChange = App.UrlChanged
