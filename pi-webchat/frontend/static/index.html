@@ -2,14 +2,65 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
     <title>pi-webchat</title>
-    <link rel="stylesheet" href="styles.css">
+    <script>
+      // Text size is an app preference: pinch adjusts it instead of zooming the page.
+      (function () {
+        var KEY = 'pi-webchat.fontScale';
+        var MIN = 0.85;
+        var MAX = 2.4;
+        var DEFAULT = 1.6;
+        var phone = window.matchMedia('(max-width: 820px)');
+        var scale = parseFloat(localStorage.getItem(KEY) || String(DEFAULT));
+        if (!(scale >= MIN && scale <= MAX)) scale = DEFAULT;
+        function apply() {
+          document.documentElement.style.fontSize = ((phone.matches ? 17 : 16) * scale) + 'px';
+          var height = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+          document.documentElement.style.setProperty('--app-height', Math.round(height) + 'px');
+        }
+        apply();
+        window.addEventListener('resize', apply);
+        if (window.visualViewport) {
+          window.visualViewport.addEventListener('resize', apply);
+          window.visualViewport.addEventListener('scroll', apply);
+        }
+        function gap(touches) {
+          var dx = touches[0].clientX - touches[1].clientX;
+          var dy = touches[0].clientY - touches[1].clientY;
+          return Math.sqrt(dx * dx + dy * dy);
+        }
+        var startGap = 0;
+        var startScale = 1;
+        var pinching = false;
+        document.addEventListener('touchstart', function (event) {
+          if (event.touches.length !== 2) return;
+          pinching = true;
+          startGap = gap(event.touches);
+          startScale = scale;
+        }, { passive: true });
+        document.addEventListener('touchmove', function (event) {
+          if (!pinching || event.touches.length !== 2) return;
+          var current = gap(event.touches);
+          if (!startGap || !current) return;
+          event.preventDefault();
+          scale = Math.min(MAX, Math.max(MIN, startScale * current / startGap));
+          apply();
+        }, { passive: false });
+        function finish(event) {
+          if (!pinching || event.touches.length >= 2) return;
+          pinching = false;
+          try { localStorage.setItem(KEY, String(scale)); } catch (error) {}
+        }
+        document.addEventListener('touchend', finish, { passive: true });
+        document.addEventListener('touchcancel', finish, { passive: true });
+      }());
+    </script>
+    <link rel="stylesheet" href="styles.css?v=15">
   </head>
   <body>
     <div id="main"></div>
-    <div id="connection-status" class="connection-status" role="status">Connecting…</div>
-    <script src="main.js?v=4"></script>
+    <script src="main.js?v=15"></script>
     <script>
       // The bearer token lives in sessionStorage: it survives a reload, not the
       // tab. EventSource cannot send it, so the stream is read with fetch. The
@@ -31,7 +82,20 @@
         window.addEventListener('pi-webchat:overlay-back', function (event) {
           app.ports.overlayBack.send(event.detail);
         });
-        var status = document.getElementById('connection-status');
+        // Browser.application owns the body, so the shell adds its own fixed chrome.
+        var status = document.createElement('div');
+        status.id = 'connection-status';
+        status.className = 'connection-status';
+        status.setAttribute('role', 'status');
+        status.textContent = 'Connecting…';
+        document.body.appendChild(status);
+        var scrollButton = document.createElement('button');
+        scrollButton.id = 'scroll-bottom';
+        scrollButton.className = 'scroll-bottom glass-island';
+        scrollButton.type = 'button';
+        scrollButton.setAttribute('aria-label', 'Scroll to bottom');
+        scrollButton.hidden = true;
+        document.body.appendChild(scrollButton);
         var controller = null;
         var retryTimer = null;
         var retryMs = 1000;
@@ -151,6 +215,7 @@
           window.addEventListener(name, touch, { capture: true, passive: true });
         });
         window.addEventListener('scroll', touch, { passive: true });
+        document.addEventListener('scroll', touch, { passive: true, capture: true });
 
         app.ports.sessionToken.subscribe(function (next) {
           if (next) {
@@ -496,7 +561,7 @@
       (function () {
         var activeOverlay = null;
         var returnFocus = null;
-        var phone = window.matchMedia('(max-width: 699px)');
+        var phone = window.matchMedia('(max-width: 820px)');
         function overlayName() {
           if (document.getElementById('file-viewer-dialog')) return 'file';
           var tasks = document.getElementById('tasks-drawer');
@@ -624,8 +689,9 @@
             watchedComposer = composer;
             if (composer && resizeObserver) resizeObserver.observe(composer);
           }
-          var bottom = composer ? composer.getBoundingClientRect().top : window.innerHeight;
-          document.body.style.setProperty('--composer-height', Math.max(0, window.innerHeight - bottom) + 'px');
+          var viewport = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+          var bottom = composer ? composer.getBoundingClientRect().top : viewport;
+          document.body.style.setProperty('--composer-height', Math.max(0, viewport - bottom) + 'px');
           var cards = document.querySelectorAll('.transcript .approval-live');
           var direction = '';
           for (var i = 0; i < cards.length; i++) {
@@ -642,12 +708,23 @@
           window.requestAnimationFrame(check);
         }
         window.addEventListener('scroll', queue, { passive: true });
+        document.addEventListener('scroll', queue, { passive: true, capture: true });
         window.addEventListener('resize', queue);
         document.addEventListener('input', queue);
         if (window.visualViewport) window.visualViewport.addEventListener('resize', queue);
         new MutationObserver(queue).observe(document.body, { childList: true, subtree: true });
         queue();
       }());
+    </script>
+    <script>
+      // Clicking the feed to scroll it must not drop the composer's focus.
+      document.addEventListener('mousedown', function (event) {
+        var active = document.activeElement;
+        if (!active || active.tagName !== 'TEXTAREA') return;
+        if (!event.target.closest || !event.target.closest('.main')) return;
+        if (event.target.closest('a, button, input, textarea, select, summary, label, [contenteditable="true"]')) return;
+        event.preventDefault();
+      }, true);
     </script>
     <script>
       // Native field sizing avoids layout reads; older engines measure only the textarea.
@@ -658,7 +735,7 @@
           queued = false;
           var input = document.querySelector('.composer-input');
           if (!input) return;
-          if (!window.matchMedia('(max-width: 699px)').matches) {
+          if (!window.matchMedia('(max-width: 820px)').matches) {
             input.style.height = '';
             input.style.overflowY = '';
             return;
@@ -685,15 +762,60 @@
       }());
     </script>
     <script>
+      // Show the jump arrow until the feed is at its end.
+      (function () {
+        var button = document.getElementById('scroll-bottom');
+        if (!button) return;
+        var feed = null;
+        var queued = false;
+        function update() {
+          queued = false;
+          var next = document.querySelector('.main');
+          if (next !== feed) {
+            feed = next;
+            if (feed) feed.addEventListener('scroll', queue, { passive: true });
+          }
+          var away = feed && feed.scrollHeight - feed.scrollTop - feed.clientHeight > 80;
+          button.hidden = !away;
+        }
+        function queue() {
+          if (queued) return;
+          queued = true;
+          window.requestAnimationFrame(update);
+        }
+        function toBottom() {
+          if (feed) feed.scrollTo({ top: feed.scrollHeight, behavior: 'smooth' });
+        }
+        button.addEventListener('pointerdown', function (event) {
+          var active = document.activeElement;
+          if (active && active.classList && active.classList.contains('composer-input')) {
+            event.preventDefault();
+            toBottom();
+          }
+        });
+        button.addEventListener('click', function (event) {
+          event.preventDefault();
+          toBottom();
+        });
+        window.addEventListener('resize', queue);
+        document.addEventListener('input', queue);
+        document.addEventListener('scroll', queue, { passive: true, capture: true });
+        if (window.visualViewport) window.visualViewport.addEventListener('resize', queue);
+        new MutationObserver(queue).observe(document.body, { childList: true, subtree: true, characterData: true });
+        update();
+      }());
+    </script>
+    <script>
       // Header: hide while reading down, reveal on upward scroll.
       (function () {
-        var lastY = window.scrollY;
+        var lastY = 0;
         var hidden = false;
-        window.addEventListener('scroll', function () {
+        function update() {
           var header = document.getElementById('app-header');
           if (!header) return;
-          var y = window.scrollY;
-          if (window.matchMedia('(max-width: 699px)').matches) {
+          var main = document.querySelector('.main');
+          var y = main ? main.scrollTop : window.scrollY;
+          if (window.matchMedia('(max-width: 820px)').matches) {
             hidden = false;
             header.classList.remove('is-hidden');
             lastY = y;
@@ -706,7 +828,9 @@
           else if (delta < -6) hidden = false;
           header.classList.toggle('is-hidden', hidden);
           lastY = y;
-        }, { passive: true });
+        }
+        window.addEventListener('scroll', update, { passive: true });
+        document.addEventListener('scroll', update, { passive: true, capture: true });
       }());
     </script>
   </body>

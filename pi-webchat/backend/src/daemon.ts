@@ -1245,6 +1245,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       return;
     }
 
+    if (request.method === "GET" && !url.pathname.startsWith("/api/") && !url.pathname.includes(".")) {
+      await serveStatic("/index.html", response);
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/api/login") {
       await handleLogin(request, response);
       return;

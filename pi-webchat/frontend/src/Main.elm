@@ -24,10 +24,14 @@ import PiWebchat.Files as Files
 {-| Create the browser element. -}
 main : Program App.Flags App.Model App.Msg
 main =
-    Browser.element
-        { init = App.init
+    Browser.application
+        { init = App.initWithUrl
         , update = App.update
-        , view = App.view
+        , view =
+            \model ->
+                { title = "pi-webchat"
+                , body = [ App.view model ]
+                }
         , subscriptions =
             \model ->
                 Sub.batch
@@ -38,6 +42,8 @@ main =
                     , fileEvent (App.FilesMsg << Files.PortEvent)
                     , overlayBack App.OverlayBack
                     ]
+        , onUrlRequest = App.UrlRequested
+        , onUrlChange = App.UrlChanged
         }
 
 

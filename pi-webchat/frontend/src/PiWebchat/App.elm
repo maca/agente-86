@@ -3,6 +3,7 @@ module PiWebchat.App exposing
     , Msg(..)
     , Flags
     , init
+    , initWithUrl
     , update
     , view
     , subscriptions
@@ -12,11 +13,13 @@ module PiWebchat.App exposing
 
 # Application
 
-@docs Model, Msg, Flags, init, update, view, subscriptions
+@docs Model, Msg, Flags, init, initWithUrl, update, view, subscriptions
 
 -}
 
+import Browser
 import Browser.Dom
+import Browser.Navigation as Nav
 import Html exposing (Html, aside, button, div, h2, header, input, label, li, main_, nav, span, text, ul)
 import Html.Attributes exposing (attribute, class, classList, disabled, for, id, style, title, value)
 import Html.Events exposing (onClick, onInput)
@@ -51,6 +54,7 @@ type alias BufferedEvent =
 -}
 type alias Model =
     { auth : Auth.Auth
+    , navKey : Maybe Nav.Key
     , current : Maybe Session.Session
     , sessions : List SessionMeta
     , composer : Composer.Model
@@ -107,6 +111,8 @@ type Msg
     = ServerEvent Decode.Value
     | StreamOpened
     | SelectSession String
+    | UrlRequested Browser.UrlRequest
+    | UrlChanged Url.Url
     | ToggleDrawer
     | ToggleRoot String
     | ToggleThinking
@@ -146,9 +152,30 @@ type Msg
 {-| Start with no selection and optionally request the URL session. -}
 init : Flags -> ( Model, Cmd Msg )
 init flags =
+    initModel flags flags.sessionId Nothing
+
+
+{-| Start from the browser URL, keeping the navigation key for session links. -}
+initWithUrl : Flags -> Url.Url -> Nav.Key -> ( Model, Cmd Msg )
+initWithUrl flags url navKey =
+    let
+        target =
+            case routeTarget url of
+                Just value ->
+                    Just value
+
+                Nothing ->
+                    flags.sessionId
+    in
+    initModel flags target (Just navKey)
+
+
+initModel : Flags -> Maybe String -> Maybe Nav.Key -> ( Model, Cmd Msg )
+initModel flags preferredSession navKey =
     let
         model =
             { auth = Auth.init flags.token
+            , navKey = navKey
             , current = Nothing
             , sessions = []
             , composer = Composer.init
@@ -159,7 +186,7 @@ init flags =
             , approvals = Approvals.init
             , files = Files.init flags.pdfViewerEnabled
             , notice = Nothing
-            , preferredSession = flags.sessionId
+            , preferredSession = preferredSession
             , loadingSession = Nothing
             , failedSessions = []
             , collapsedRoots = []
@@ -249,6 +276,22 @@ update msg model =
 
         SelectSession id ->
             selectSession id model
+
+        UrlRequested request ->
+            case request of
+                Browser.Internal url ->
+                    case model.navKey of
+                        Just key ->
+                            ( model, Nav.pushUrl key (Url.toString url) )
+
+                        Nothing ->
+                            ( model, Cmd.none )
+
+                Browser.External href ->
+                    ( model, Nav.load href )
+
+        UrlChanged url ->
+            handleUrlChanged url model
 
         ToggleRoot id ->
             ( { model
@@ -600,24 +643,156 @@ ensureSelection model =
 autoSelection : Model -> Maybe String
 autoSelection model =
     case model.preferredSession of
-        Just id ->
-            if List.member id model.failedSessions then
+        Just target ->
+            if List.member target model.failedSessions then
                 firstSelectable model
 
             else
-                case findMeta id model.sessions of
-                    Just meta ->
-                        if isSubsession meta then
-                            firstSelectable model
+                case resolveSession target model.sessions of
+                    Just id ->
+                        case findMeta id model.sessions of
+                            Just meta ->
+                                if isSubsession meta then
+                                    firstSelectable model
 
-                        else
-                            Just meta.id
+                                else
+                                    Just meta.id
+
+                            Nothing ->
+                                Just id
 
                     Nothing ->
-                        Just id
+                        if List.isEmpty model.sessions then
+                            Nothing
+
+                        else
+                            firstSelectable model
 
         Nothing ->
             firstSelectable model
+
+
+resolveSession : String -> List SessionMeta -> Maybe String
+resolveSession target metas =
+    if List.any (\meta -> meta.id == target) metas then
+        Just target
+
+    else
+        let
+            wanted =
+                normalizeId target
+
+            matches =
+                List.filter (\meta -> String.startsWith wanted (normalizeId meta.id)) metas
+        in
+        if String.isEmpty wanted then
+            Nothing
+
+        else
+            case matches of
+                meta :: _ ->
+                    Just meta.id
+
+                [] ->
+                    Nothing
+
+
+normalizeId : String -> String
+normalizeId value =
+    value
+        |> String.toLower
+        |> String.filter Char.isAlphaNum
+
+
+shortId : String -> String
+shortId value =
+    String.left 12 (normalizeId value)
+
+
+slugify : String -> String
+slugify value =
+    let
+        add char acc =
+            if Char.isAlphaNum char then
+                acc ++ String.fromChar (Char.toLower char)
+
+            else if String.isEmpty acc || String.endsWith "-" acc then
+                acc
+
+            else
+                acc ++ "-"
+
+        built =
+            List.foldl add "" (String.toList value)
+    in
+    if String.endsWith "-" built then
+        String.dropRight 1 built
+
+    else
+        built
+
+
+sessionPath : SessionMeta -> String
+sessionPath meta =
+    let
+        slug =
+            Maybe.map slugify meta.name
+                |> Maybe.withDefault ""
+    in
+    "/"
+        ++ shortId meta.id
+        ++ (if String.isEmpty slug then
+                ""
+
+            else
+                "-" ++ slug
+           )
+
+
+routeTarget : Url.Url -> Maybe String
+routeTarget url =
+    let
+        segments =
+            String.split "/" url.path
+                |> List.filter (not << String.isEmpty)
+    in
+    case segments of
+        [ segment ] ->
+            List.head (String.split "-" segment)
+                |> Maybe.map (String.trim)
+
+        _ ->
+            queryParam "session" url
+
+
+queryParam : String -> Url.Url -> Maybe String
+queryParam key url =
+    Maybe.withDefault "" url.query
+        |> String.split "&"
+        |> List.filterMap
+            (\part ->
+                case String.split "=" part of
+                    name :: value :: _ ->
+                        if name == key then
+                            Just value
+
+                        else
+                            Nothing
+
+                    _ ->
+                        Nothing
+            )
+        |> List.head
+
+
+urlForSession : Model -> SessionMeta -> Cmd Msg
+urlForSession model meta =
+    case model.navKey of
+        Just key ->
+            Nav.replaceUrl key (sessionPath meta)
+
+        Nothing ->
+            Cmd.none
 
 
 firstSelectable : Model -> Maybe String
@@ -710,6 +885,23 @@ resyncSession id model =
 selectSession : String -> Model -> ( Model, Cmd Msg )
 selectSession id model =
     let
+        ( selected, cmd ) =
+            openSession id model
+
+        navigation =
+            case ( model.navKey, findMeta id model.sessions ) of
+                ( Just key, Just meta ) ->
+                    Nav.pushUrl key (sessionPath meta)
+
+                _ ->
+                    Cmd.none
+    in
+    ( selected, Cmd.batch [ cmd, navigation ] )
+
+
+openSession : String -> Model -> ( Model, Cmd Msg )
+openSession id model =
+    let
         cleared =
             { model
                 | current = Nothing
@@ -725,6 +917,25 @@ selectSession id model =
             startSnapshot id cleared
     in
     ( selected, Cmd.batch [ cmd, Cmd.map FilesMsg Files.cancelAll ] )
+
+
+handleUrlChanged : Url.Url -> Model -> ( Model, Cmd Msg )
+handleUrlChanged url model =
+    case routeTarget url of
+        Just target ->
+            case resolveSession target model.sessions of
+                Just id ->
+                    if Maybe.map Session.id model.current == Just id || model.loadingSession == Just id then
+                        ( model, Cmd.none )
+
+                    else
+                        openSession id model
+
+                Nothing ->
+                    ensureSelection { model | preferredSession = Just target }
+
+        Nothing ->
+            ( model, Cmd.none )
 
 
 {-| A request the daemon refused for want of a live session, or failed.
@@ -1412,8 +1623,20 @@ metaEvent id meta model =
 
         ( selected, selectCmd ) =
             selectPendingChat ensured
+
+        urlCmd =
+            case selected.current of
+                Just session ->
+                    if Session.id session == id then
+                        urlForSession selected meta
+
+                    else
+                        Cmd.none
+
+                Nothing ->
+                    Cmd.none
     in
-    ( selected, Cmd.batch [ ensureCmd, selectCmd ] )
+    ( selected, Cmd.batch [ ensureCmd, selectCmd, urlCmd ] )
 
 
 sessionsEvent : List SessionMeta -> Model -> ( Model, Cmd Msg )
@@ -1562,8 +1785,15 @@ snapshotLoaded id snapshot model =
                     )
                     base
                     buffered
+            urlCmd =
+                case replayed.current of
+                    Just current ->
+                        urlForSession replayed (Session.meta current)
+
+                    Nothing ->
+                        Cmd.none
         in
-        ( replayed, Cmd.none )
+        ( replayed, urlCmd )
 
     else
         ( model, Cmd.none )
