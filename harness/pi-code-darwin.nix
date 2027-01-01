@@ -320,6 +320,16 @@ let
 
       # Provider credentials are managed by Pi itself under $CFG_DIR.
 
+      # Claude Code (spawned by pi-claude-bridge) keeps its own login, which
+      # the seatbelt profile cannot read from the macOS Keychain. Host side,
+      # pass-sandbox reads the vault, so no per-directory unlock is needed.
+      CLAUDE_CODE_OAUTH_TOKEN="$(${sandboxPass.pass-sandbox}/bin/pass-sandbox show claude/oauth-token 2>/dev/null || true)"
+      if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+        ENV_ARGS+=("CLAUDE_CODE_OAUTH_TOKEN=$CLAUDE_CODE_OAUTH_TOKEN")
+      else
+        launch_step "[secrets] claude/oauth-token not read from the pass-sandbox vault; Claude Code may need a login"
+      fi
+
       # jira: nothing injected at launch — the in-sandbox `jira` shim
       # resolves the token at call time and generates its config on first use.
       rm -f "$CFG_DIR/jira-config.yml"   # legacy token-bearing config cleanup
