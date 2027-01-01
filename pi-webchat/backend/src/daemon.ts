@@ -663,8 +663,8 @@ function json(response: ServerResponse, status: number, value: unknown, headers:
   response.end(body);
 }
 
-function text(response: ServerResponse, status: number, body: string, type = "text/plain; charset=utf-8"): void {
-  response.writeHead(status, { "content-type": type, "content-length": Buffer.byteLength(body) });
+function text(response: ServerResponse, status: number, body: string, type = "text/plain; charset=utf-8", headers: Record<string, string> = {}): void {
+  response.writeHead(status, { "content-type": type, "content-length": Buffer.byteLength(body), ...headers });
   response.end(body);
 }
 
@@ -1138,9 +1138,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     }
     try {
       const body = await readFile(resolve(staticDir, name), "utf8");
-      text(response, 200, body, staticPlaceholders[name].type);
+      text(response, 200, body, staticPlaceholders[name].type, { "cache-control": "no-store" });
     } catch {
-      text(response, 200, staticPlaceholders[name].body, staticPlaceholders[name].type);
+      text(response, 200, staticPlaceholders[name].body, staticPlaceholders[name].type, { "cache-control": "no-store" });
     }
   }
 
