@@ -281,6 +281,9 @@ let
       (subpath "/private/tmp")
       (subpath "$SANDBOX_TMP")
     ])
+    # The unsandboxed pi-webchat daemon writes and prunes here; a symlink
+    # planted by an agent would redirect it.
+    (deny [ "file-write*" ] [ (subpath "/private/tmp/pi-webchat-uploads") ])
 
     # Nix store — full read so store symlinks resolve; exec granted above
     (allow [ "file-read-metadata" ] [ (literal "/nix") (literal "/nix/store") ])

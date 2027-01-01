@@ -3,6 +3,8 @@ module PiWebchat.Composer exposing
     , Config
     , Msg(..)
     , init
+    , maxFileBytes
+    , promptText
     , view
     , sessionSettings
     )
@@ -11,7 +13,7 @@ module PiWebchat.Composer exposing
 
 # State
 
-@docs Model, Config, Msg, init
+@docs Model, Config, Msg, init, maxFileBytes, promptText
 
 # View
 
@@ -19,8 +21,9 @@ module PiWebchat.Composer exposing
 
 -}
 
+import File exposing (File)
 import Html exposing (Html, button, div, label, option, select, span, text, textarea)
-import Html.Attributes exposing (attribute, class, classList, disabled, placeholder, rows, selected, type_, value)
+import Html.Attributes exposing (attribute, class, classList, disabled, placeholder, readonly, rows, selected, type_, value)
 import Html.Events exposing (on, onClick, onInput, preventDefaultOn, targetValue)
 import Json.Decode as Decode
 import PiWebchat.Protocol exposing
@@ -32,10 +35,12 @@ import PiWebchat.Protocol exposing
     )
 
 
-{-| The editable draft.
+{-| The editable draft and the files that upload when it is sent.
 -}
 type alias Model =
     { draft : String
+    , files : List File
+    , uploading : Bool
     }
 
 
@@ -58,6 +63,9 @@ type alias Config =
 -}
 type Msg
     = DraftChanged String
+    | PickFiles
+    | FilesAdded (List File)
+    | RemoveFile Int
     | Prompt (Maybe String)
     | Abort
     | Compact
@@ -72,7 +80,37 @@ type Msg
 {-| Start with an empty draft. -}
 init : Model
 init =
-    { draft = "" }
+    { draft = "", files = [], uploading = False }
+
+
+{-| The daemon's upload limit (`MAX_FILE_BYTES`). -}
+maxFileBytes : Int
+maxFileBytes =
+    50 * 1024 * 1024
+
+
+{-| The draft followed by the uploaded paths, for the agent to open. -}
+promptText : String -> List String -> String
+promptText draft paths =
+    if List.isEmpty paths then
+        draft
+
+    else
+        [ String.trim draft
+        , "Attached files:\n" ++ String.join "\n" (List.map (\path -> "- `" ++ path ++ "`") paths)
+        ]
+            |> List.filter (not << String.isEmpty)
+            |> String.join "\n\n"
+
+
+hasContent : Model -> Bool
+hasContent composer =
+    String.trim composer.draft /= "" || not (List.isEmpty composer.files)
+
+
+sendable : Config -> Bool
+sendable config =
+    config.capabilities.prompt && hasContent config.composer && not config.composer.uploading
 
 
 {-| Render a mobile-first prompt and session controls.
@@ -83,16 +121,13 @@ view config =
         capabilities =
             config.capabilities
 
-        canSend =
-            capabilities.prompt && String.trim config.composer.draft /= ""
-
         actions =
             (if capabilities.prompt then
                 if config.status == Running then
                     runningActions config
 
                 else
-                    [ composerButton "button primary composer-send" "Send" (Prompt Nothing) (not canSend) ]
+                    [ composerButton "button primary composer-send" "Send" (Prompt Nothing) (not (sendable config)) ]
 
              else
                 []
@@ -117,19 +152,27 @@ view config =
     div
         [ classList
             [ ( "composer", True )
-            , ( "has-draft", String.trim config.composer.draft /= "" )
+            , ( "has-draft", hasContent config.composer )
             ]
+        , preventDefaultOn "dragover" (Decode.map (\msg -> ( msg, True )) (draggedFiles config))
+        , preventDefaultOn "drop" (droppedFiles "dataTransfer" config)
         ]
         [ phoneQueue config
         , div [ class "composer-inner glass-island" ]
-            [ if capabilities.research then
-                div [ class "composer-input-row" ]
-                    [ promptInput config
-                    , researchToggle config
-                    ]
+            [ attachments config.composer
+            , div [ class "composer-input-row" ]
+                [ if capabilities.prompt then
+                    attachButton config
 
-              else
-                promptInput config
+                  else
+                    text ""
+                , promptInput config
+                , if capabilities.research then
+                    researchToggle config
+
+                  else
+                    text ""
+                ]
             , div [ class "composer-status" ]
                 [ if config.status == Running && capabilities.prompt then
                     span [ class "composer-mode-hint" ]
@@ -162,10 +205,84 @@ promptInput config =
             )
         , attribute "aria-label" "Prompt"
         , disabled (not config.capabilities.prompt)
+        , readonly config.composer.uploading
         , onInput DraftChanged
+        , preventDefaultOn "paste" (droppedFiles "clipboardData" config)
         , preventDefaultOn "keydown" (keydownDecoder config)
         ]
         []
+
+
+attachButton : Config -> Html Msg
+attachButton config =
+    button
+        [ class "button composer-attach"
+        , type_ "button"
+        , attribute "aria-label" "Attach files"
+        , onClick PickFiles
+        , disabled config.composer.uploading
+        ]
+        []
+
+
+attachments : Model -> Html Msg
+attachments composer =
+    if List.isEmpty composer.files then
+        text ""
+
+    else
+        div [ class "composer-files" ]
+            (List.indexedMap (attachment composer.uploading) composer.files
+                ++ [ if composer.uploading then
+                        span [ class "composer-uploading", attribute "role" "status" ] [ text "Uploading…" ]
+
+                     else
+                        text ""
+                   ]
+            )
+
+
+attachment : Bool -> Int -> File -> Html Msg
+attachment uploading index file =
+    span [ class "composer-file" ]
+        [ span [ class "composer-file-name" ] [ text (File.name file) ]
+        , button
+            [ class "composer-file-remove"
+            , type_ "button"
+            , attribute "aria-label" ("Remove " ++ File.name file)
+            , onClick (RemoveFile index)
+            , disabled uploading
+            ]
+            [ text "×" ]
+        ]
+
+
+{-| Only file transfers match; pasted and dropped text keeps its default.
+-}
+droppedFiles : String -> Config -> Decode.Decoder ( Msg, Bool )
+droppedFiles source config =
+    Decode.at [ source, "files" ] (Decode.list File.decoder)
+        |> Decode.andThen
+            (\files ->
+                if List.isEmpty files || not config.capabilities.prompt then
+                    Decode.fail "no files"
+
+                else
+                    Decode.succeed ( FilesAdded files, True )
+            )
+
+
+draggedFiles : Config -> Decode.Decoder Msg
+draggedFiles config =
+    Decode.at [ "dataTransfer", "types" ] (Decode.list Decode.string)
+        |> Decode.andThen
+            (\types ->
+                if List.member "Files" types && config.capabilities.prompt then
+                    Decode.succeed NoOp
+
+                else
+                    Decode.fail "no files"
+            )
 
 
 composerButton : String -> String -> Msg -> Bool -> Html Msg
@@ -211,18 +328,15 @@ researchToggle config =
 runningActions : Config -> List (Html Msg)
 runningActions config =
     let
-        canSend =
-            String.trim config.composer.draft /= ""
-
         modes =
             List.filterMap identity
                 [ if config.capabilities.steer then
-                    Just (composerButton "button composer-steer" "Steer" (Prompt (Just "steer")) (not (canSend && config.capabilities.prompt)))
+                    Just (composerButton "button composer-steer" "Steer" (Prompt (Just "steer")) (not (sendable config)))
 
                   else
                     Nothing
                 , if config.capabilities.followUp then
-                    Just (composerButton "button composer-follow-up" "Follow-up" (Prompt (Just "followUp")) (not (canSend && config.capabilities.prompt)))
+                    Just (composerButton "button composer-follow-up" "Follow-up" (Prompt (Just "followUp")) (not (sendable config)))
 
                   else
                     Nothing

@@ -8,6 +8,12 @@ Browser ↔ daemon over same-origin HTTP.
 - `GET /api/snapshot?session=<id>` returns a Snapshot.
 - `GET /api/file?session=<sessionId>&id=<toolCallId>` streams a file offered
   by `share_file`; the browser never supplies a path.
+- `POST /api/upload?session=<sessionId>&name=<file name>` stores the raw body
+  (50 MB at most, else 413) and returns `{"ok":true,"path"}`. The page uploads
+  on send and lists the paths in the prompt. Files live in
+  `/tmp/pi-webchat-uploads/<sessionId>/<hash>-<name>`, readable by the agent and
+  writable only by the daemon, which deletes them after seven days; a durable
+  chat's files also go when the chat is deleted.
 - `POST /api/command` with a Command JSON returns `{"ok":true}` or
   `{"ok":false,"error":"..."}` (HTTP 400/500 allowed).
 - Auth: the daemon holds one password as a scrypt hash line

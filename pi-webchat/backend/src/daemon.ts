@@ -42,12 +42,14 @@ import { approvalTargets, pidNamespace, type ApprovalTarget, type LinkableSessio
 import { LoginLimiter, parsePasswordHash, SessionTable, verifyPassword, type PasswordHash } from "./auth.ts";
 import { FileTransfers } from "./daemon-files.ts";
 import { DownloadTickets, validDownloadId } from "./download-tickets.ts";
+import { UploadError, UploadStore } from "./uploads.ts";
 
 export { MAX_FIELD_CHARS, MAX_FRAME_BYTES, MAX_MESSAGES_PER_SESSION };
 export const MAX_QUEUE_ITEMS = 100;
 export const DEFAULT_ENDED_TTL_MS = 5 * 60_000;
 export const MAX_ENDED_CHILDREN = 50;
 const MAX_HTTP_BODY = 1024 * 1024;
+const UPLOAD_PRUNE_INTERVAL_MS = 60 * 60_000;
 
 export interface SessionState {
   meta: SessionMeta;
@@ -589,6 +591,9 @@ export interface DaemonOptions {
   downloadTicketTtlMs?: number;
   maxDownloadTickets?: number;
   maxDownloadTicketsPerLogin?: number;
+  uploadDir?: string;
+  uploadTtlMs?: number;
+  maxUploadBytes?: number;
   /** Answers requests under /api/durable after auth and origin checks; true when handled. */
   extraRoutes?: (request: IncomingMessage, response: ServerResponse, url: URL) => boolean | Promise<boolean>;
 }
@@ -600,6 +605,7 @@ export interface Daemon {
   sessions: Map<string, SessionState>;
   hub: SessionHub;
   approvals?: PassApprovals;
+  uploads: UploadStore;
   close(): Promise<void>;
 }
 
@@ -814,6 +820,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     ttlMs: options.downloadTicketTtlMs,
     maxTickets: options.maxDownloadTickets,
     maxTicketsPerLogin: options.maxDownloadTicketsPerLogin,
+  });
+  const uploads = new UploadStore({
+    root: options.uploadDir,
+    ttlMs: options.uploadTtlMs,
+    maxBytes: options.maxUploadBytes,
   });
   const sseClients = new Map<ServerResponse, { keepalive: ReturnType<typeof setInterval>; token?: string }>();
   const httpSockets = new Set<Socket>();
@@ -1237,6 +1248,29 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     json(response, 200, { ok: true, ...issued }, headers);
   }
 
+  async function handleUpload(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
+    const refuse = (status: number, error: string) => {
+      json(response, status, { ok: false, error }, { "cache-control": "no-store", connection: "close" });
+      request.resume();
+    };
+    if (!sameOrigin(request)) return refuse(403, "cross-origin upload refused");
+    const sessionId = url.searchParams.get("session");
+    const name = url.searchParams.get("name");
+    if (!sessionId || !name) return refuse(400, "session and name are required");
+    const meta = hub.sessions.get(sessionId)?.meta;
+    if (!meta) return refuse(404, "session not found");
+    if (meta.controllable === false || !(meta.capabilities ?? allCapabilities).prompt) {
+      return refuse(400, "session does not accept prompts");
+    }
+    try {
+      const path = await uploads.save(sessionId, name, request);
+      json(response, 200, { ok: true, path }, { "cache-control": "no-store" });
+    } catch (error) {
+      if (!(error instanceof UploadError)) throw error;
+      refuse(error.status, error.message);
+    }
+  }
+
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", "http://localhost");
 
@@ -1280,6 +1314,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       }
       if (await options.extraRoutes(request, response, url)) return;
       text(response, 404, "Not found");
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/upload") {
+      await handleUpload(request, response, url);
       return;
     }
 
@@ -1449,6 +1488,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     hub.pruneEnded();
   }, options.maintenanceIntervalMs ?? 30_000);
   maintenance.unref();
+  const pruneUploads = () => {
+    void uploads.prune().catch((error) => console.error(`pi-webchat: cannot prune uploads: ${error instanceof Error ? error.message : error}`));
+  };
+  pruneUploads();
+  const uploadPrune = setInterval(pruneUploads, UPLOAD_PRUNE_INTERVAL_MS);
+  uploadPrune.unref();
   const sweep = setInterval(() => {
     sessions.prune();
     downloadTickets.prune();
@@ -1465,10 +1510,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     sessions: hub.sessions,
     hub,
     approvals,
+    uploads,
     async close() {
       if (closed) return;
       closed = true;
       clearInterval(maintenance);
+      clearInterval(uploadPrune);
       clearInterval(sweep);
       unsubscribe();
       unsubscribeApprovals?.();

@@ -20,6 +20,8 @@ module PiWebchat.App exposing
 import Browser
 import Browser.Dom
 import Browser.Navigation as Nav
+import File exposing (File)
+import File.Select as Select
 import Html exposing (Html, aside, button, div, h2, header, input, label, li, main_, nav, span, text, ul)
 import Html.Attributes exposing (attribute, class, classList, disabled, for, id, style, title, value)
 import Html.Events exposing (onClick, onInput)
@@ -28,6 +30,7 @@ import Http
 import Json.Decode as Decode
 import Json.Encode as Encode
 import Url
+import Url.Builder
 import PiWebchat.Approvals as Approvals
 import PiWebchat.Auth as Auth
 import PiWebchat.Composer as Composer
@@ -124,6 +127,7 @@ type Msg
     | NoOp
     | DismissNotice
     | ComposerMsg Composer.Msg
+    | FilesUploaded String (Maybe String) (Result RequestError (List String))
     | SnapshotLoaded String Protocol.Snapshot
     | SnapshotFailed String String
     | CommandSent
@@ -353,6 +357,9 @@ update msg model =
 
         SnapshotFailed id err ->
             snapshotFailed id err model
+
+        FilesUploaded sessionId mode result ->
+            filesUploaded sessionId mode result model
 
         CommandSent ->
             ( model, Cmd.none )
@@ -1302,7 +1309,22 @@ updateComposer : Composer.Msg -> Model -> ( Model, Cmd Msg )
 updateComposer msg model =
     case msg of
         Composer.DraftChanged draft ->
-            ( { model | composer = { draft = draft } }, Cmd.none )
+            ( updateDraft (\composer -> { composer | draft = draft }) model, Cmd.none )
+
+        Composer.PickFiles ->
+            ( model, Select.files [] (\first rest -> ComposerMsg (Composer.FilesAdded (first :: rest))) )
+
+        Composer.FilesAdded files ->
+            ( addFiles files model, Cmd.none )
+
+        Composer.RemoveFile index ->
+            ( updateDraft
+                (\composer ->
+                    { composer | files = List.take index composer.files ++ List.drop (index + 1) composer.files }
+                )
+                model
+            , Cmd.none
+            )
 
         Composer.Prompt mode ->
             sendPrompt mode model
@@ -1332,6 +1354,102 @@ updateComposer msg model =
             ( model, Cmd.none )
 
 
+updateDraft : (Composer.Model -> Composer.Model) -> Model -> Model
+updateDraft change model =
+    if model.composer.uploading then
+        model
+
+    else
+        { model | composer = change model.composer }
+
+
+addFiles : List File -> Model -> Model
+addFiles files model =
+    let
+        ( accepted, refused ) =
+            List.partition (\file -> File.size file <= Composer.maxFileBytes) files
+
+        added =
+            updateDraft (\composer -> { composer | files = composer.files ++ accepted }) model
+    in
+    if List.isEmpty refused then
+        added
+
+    else
+        setNotice Protocol.NoticeError
+            ("Files are limited to 50 MB: " ++ String.join ", " (List.map File.name refused))
+            added
+
+
+uploadFiles : Auth.Auth -> String -> List File -> Task.Task RequestError (List String)
+uploadFiles auth sessionId files =
+    files
+        |> List.map (uploadFile auth sessionId)
+        |> Task.sequence
+
+
+uploadFile : Auth.Auth -> String -> File -> Task.Task RequestError String
+uploadFile auth sessionId file =
+    Http.task
+        { method = "POST"
+        , headers = Auth.headers auth
+        , url =
+            Url.Builder.absolute [ "api", "upload" ]
+                [ Url.Builder.string "session" sessionId
+                , Url.Builder.string "name" (File.name file)
+                ]
+        , body = Http.fileBody file
+        , resolver = Http.stringResolver (unauthorized (uploadResult (File.name file)))
+        , timeout = Nothing
+        }
+
+
+uploadResult : String -> Http.Response String -> Result String String
+uploadResult name response =
+    case response of
+        Http.GoodStatus_ _ body ->
+            Decode.decodeString (Decode.field "path" Decode.string) body
+                |> Result.mapError (\_ -> "Could not upload " ++ name ++ ": unexpected response.")
+
+        Http.BadStatus_ metadata body ->
+            Err
+                ("Could not upload "
+                    ++ name
+                    ++ ": "
+                    ++ responseError body ("HTTP " ++ String.fromInt metadata.statusCode)
+                )
+
+        _ ->
+            Err ("Could not upload " ++ name ++ ": the server could not be reached.")
+
+
+filesUploaded : String -> Maybe String -> Result RequestError (List String) -> Model -> ( Model, Cmd Msg )
+filesUploaded sessionId mode result model =
+    let
+        composer =
+            model.composer
+
+        idle =
+            { model | composer = { composer | uploading = False } }
+    in
+    if not composer.uploading then
+        ( model, Cmd.none )
+
+    else
+        case result of
+            Ok paths ->
+                ( { model | composer = Composer.init }
+                , commandRequest model.auth
+                    (Protocol.command sessionId (Protocol.Prompt (Composer.promptText composer.draft paths) mode))
+                )
+
+            Err Unauthorized ->
+                update SessionExpired idle
+
+            Err (Failed err) ->
+                ( setNotice Protocol.NoticeError err idle, Cmd.none )
+
+
 sendPrompt : Maybe String -> Model -> ( Model, Cmd Msg )
 sendPrompt mode model =
     case model.current of
@@ -1340,10 +1458,13 @@ sendPrompt mode model =
 
         Just session ->
             let
+                composer =
+                    model.composer
+
                 draft =
-                    model.composer.draft
+                    composer.draft
             in
-            if String.trim draft == "" then
+            if composer.uploading || (String.trim draft == "" && List.isEmpty composer.files) then
                 ( model, Cmd.none )
 
             else
@@ -1356,10 +1477,19 @@ sendPrompt mode model =
                             _ ->
                                 mode
 
-                    cmd =
-                        Protocol.command (Session.id session) (Protocol.Prompt draft routingMode)
+                    sessionId =
+                        Session.id session
                 in
-                ( { model | composer = Composer.init }, commandRequest model.auth cmd )
+                if List.isEmpty composer.files then
+                    ( { model | composer = Composer.init }
+                    , commandRequest model.auth (Protocol.command sessionId (Protocol.Prompt draft routingMode))
+                    )
+
+                else
+                    ( { model | composer = { composer | uploading = True } }
+                    , uploadFiles model.auth sessionId composer.files
+                        |> Task.attempt (FilesUploaded sessionId routingMode)
+                    )
 
 
 sendAction : Protocol.CommandAction -> Model -> ( Model, Cmd Msg )

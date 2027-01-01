@@ -598,6 +598,7 @@ export class Supervisor {
     await ensurePrivateDir(chat.paths.scratchDir);
     await ensurePrivateDir(chat.paths.sockDir);
     await ensureLogFile(chat.paths.logFile);
+    const uploadDir = await this.options.daemon.uploads.directory(chat.id);
 
     let server: NetServer | undefined;
     let relay: ModelRelay | undefined;
@@ -624,6 +625,7 @@ export class Supervisor {
         "--state", chat.paths.stateDir,
         "--scratch", chat.paths.scratchDir,
         "--sock-dir", chat.paths.sockDir,
+        "--read-only", uploadDir,
       ], {
         stdio: ["pipe", "pipe", "pipe"],
         detached: true,
@@ -831,6 +833,7 @@ export class Supervisor {
     await rm(chat.paths.stateDir, { recursive: true, force: true });
     await rm(chat.paths.scratchDir, { recursive: true, force: true });
     await rm(chat.paths.sockDir, { recursive: true, force: true });
+    await this.options.daemon.uploads.remove(chat.id);
     await rm(chat.paths.logFile, { force: true });
     await rm(chat.paths.researchLog, { force: true });
   }

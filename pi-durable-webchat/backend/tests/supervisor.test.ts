@@ -98,6 +98,7 @@ async function launch(prepared: Prepared, options: StackOptions = {}): Promise<S
     port: 0,
     sockPath: join(prepared.state, "daemon", "agent.sock"),
     staticDir: join(prepared.dir, "static"),
+    uploadDir: join(prepared.dir, "uploads"),
     passwordHash: prepared.hash,
     sessionSweepMs: 20,
     extraRoutes: (request, response, url) => {

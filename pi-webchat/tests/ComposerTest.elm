@@ -218,6 +218,19 @@ phoneTests =
                 , \query -> query |> Query.find [ Selector.class "composer-phone-queue" ] |> Query.has [ Selector.text "Not sent 1" ]
                 , \query -> query |> Query.has [ Selector.class "composer-clear" ]
                 ]
+    , test "uploaded paths follow the draft" <| \_ ->
+        Composer.promptText "Look at this\n" [ "/tmp/a.png", "/tmp/b c.pdf" ]
+            |> Expect.equal "Look at this\n\nAttached files:\n- `/tmp/a.png`\n- `/tmp/b c.pdf`"
+    , test "files can be sent without a draft" <| \_ ->
+        Composer.promptText "  " [ "/tmp/a.png" ]
+            |> Expect.equal "Attached files:\n- `/tmp/a.png`"
+    , test "a prompt without files is sent as typed" <| \_ ->
+        Composer.promptText " as typed " []
+            |> Expect.equal " as typed "
+    , test "the attach button follows the prompt capability" <| \_ ->
+        Composer.view (runningConfig "")
+            |> Query.fromHtml
+            |> Query.has [ Selector.class "composer-attach" ]
     , test "an empty queue shows no queue island" <| \_ ->
         let
             base =
@@ -234,7 +247,7 @@ phoneTests =
 
 runningConfig : String -> Composer.Config
 runningConfig draft =
-    { composer = { draft = draft }
+    { composer = { draft = draft, files = [], uploading = False }
     , status = Protocol.Running
     , models = []
     , model = Nothing

@@ -77,7 +77,7 @@ test("durable daemon listens on a unix socket and wires the classic daemon, pass
     staticDir,
     searxngUrl: "http://127.0.0.1:8880/search",
     chatEnvFile: envFile,
-  });
+  }, { uploadDir: join(dir, "uploads") });
   t.after(async () => { await running.close(); await rm(dir, { recursive: true, force: true }); });
   assert.equal(running.daemon.listenSocket, listenSocket);
   assert.equal(running.daemon.port, undefined);

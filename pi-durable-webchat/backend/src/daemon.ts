@@ -28,7 +28,7 @@ export interface DurableDaemon {
   close(): Promise<void>;
 }
 
-export async function startDurableDaemon(args: DaemonArgs): Promise<DurableDaemon> {
+export async function startDurableDaemon(args: DaemonArgs, options: { uploadDir?: string } = {}): Promise<DurableDaemon> {
   const basePrompt = await readFile(new URL("../../prompts/base.md", import.meta.url), "utf8");
   const instancePrompt = await readFile(args.prompt, "utf8");
   const systemPrompt = `${basePrompt.trimEnd()}\n\n${instancePrompt}`;
@@ -42,6 +42,7 @@ export async function startDurableDaemon(args: DaemonArgs): Promise<DurableDaemo
     sockPath: join(args.state, "daemon", "agent.sock"),
     staticDir: args.staticDir,
     passwordFile: args.passwordFile,
+    uploadDir: options.uploadDir,
     extraRoutes: (request, response, url) => {
       if (!supervisor) {
         response.writeHead(503, { "content-type": "application/json" });
