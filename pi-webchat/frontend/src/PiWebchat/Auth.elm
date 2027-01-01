@@ -298,7 +298,7 @@ view auth =
                         , onClick PasskeyLogin
                         , disabled current.busy
                         ]
-                        [ text "Unlock with fingerprint" ]
+                        [ text "Sign in with passkey" ]
                     ]
                 ]
 

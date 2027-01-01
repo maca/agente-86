@@ -529,7 +529,7 @@ update msg model =
         PasskeyRegister ->
             ( { model
                 | drawerOpen = False
-                , notice = Just { level = Protocol.NoticeInfo, text = "Waiting for the Android fingerprint prompt…" }
+                , notice = Just { level = Protocol.NoticeInfo, text = "Waiting for your passkey app…" }
               }
             , Ports.passkeyRequest (Encode.object [ ( "action", Encode.string "register" ) ])
             )
@@ -645,16 +645,16 @@ handlePasskeyResult value model =
             else
                 let
                     ( auth, _, _ ) =
-                        Auth.update (Auth.PasskeyFailed (Maybe.withDefault "Fingerprint unlock failed." (text "error"))) model.auth
+                        Auth.update (Auth.PasskeyFailed (Maybe.withDefault "Passkey sign-in failed." (text "error"))) model.auth
                 in
                 ( { model | auth = auth }, Cmd.none )
 
         Just "register" ->
             if ok then
-                ( setNotice Protocol.NoticeInfo "Fingerprint passkey added." model, Cmd.none )
+                ( setNotice Protocol.NoticeInfo "Passkey added." model, Cmd.none )
 
             else
-                ( setNotice Protocol.NoticeError ("Could not add fingerprint: " ++ Maybe.withDefault "unknown error" (text "error")) model, Cmd.none )
+                ( setNotice Protocol.NoticeError ("Could not add passkey: " ++ Maybe.withDefault "unknown error" (text "error")) model, Cmd.none )
 
         _ ->
             ( model, Cmd.none )
@@ -2743,7 +2743,7 @@ drawerActions model =
                     , attribute "type" "button"
                     , onClick PasskeyRegister
                     ]
-                    [ text "Add fingerprint" ]
+                    [ text "Add passkey" ]
                 , button
                     [ class "button drawer-action drawer-sign-out"
                     , attribute "type" "button"

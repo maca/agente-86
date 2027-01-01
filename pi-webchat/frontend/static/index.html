@@ -57,11 +57,11 @@
         document.addEventListener('touchcancel', finish, { passive: true });
       }());
     </script>
-    <link rel="stylesheet" href="styles.css?v=24">
+    <link rel="stylesheet" href="styles.css?v=25">
   </head>
   <body>
     <div id="main"></div>
-    <script src="main.js?v=24"></script>
+    <script src="main.js?v=25"></script>
     <script>
       // The bearer token lives in sessionStorage: it survives a reload, not the
       // tab. EventSource cannot send it, so the stream is read with fetch. The
@@ -568,11 +568,11 @@
 
         async function runPasskey(action) {
           if (!window.isSecureContext || !navigator.credentials || !window.PublicKeyCredential) {
-            throw new Error('This browser does not support fingerprint passkeys.');
+            throw new Error('This browser does not support passkeys.');
           }
           if (PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) {
             var available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
-            if (!available) throw new Error('No fingerprint or screen lock is available on this device.');
+            if (!available) throw new Error('Passkeys are not available on this device. Check its screen lock and passkey app.');
           }
           var status = await fetch('/api/passkey/status', { cache: 'no-store' }).then(function (response) { return response.json(); });
           if (!status.enabled) throw new Error('Passkeys are not enabled on this server.');
@@ -581,12 +581,12 @@
             var created = await navigator.credentials.create({ publicKey: passkeyOptions(creation) });
             await passkeyPost('/api/passkey/register/finish', {
               credential: passkeyAttestation(created),
-              name: 'Android fingerprint',
+              name: 'Android passkey',
             });
             return { action: 'register', ok: true };
           }
           if (!status.registered) {
-            throw new Error('No fingerprint is set up yet. Sign in with your password, then add it from the session menu.');
+            throw new Error('No passkey is set up yet. Sign in with your password, then add it from the session menu.');
           }
           var request = await passkeyPost('/api/passkey/login/begin', {});
           var assertion = await navigator.credentials.get({ publicKey: passkeyOptions(request) });
