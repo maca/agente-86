@@ -2327,6 +2327,8 @@ EOF
           stamp_entries "$STORE" "$@"
           scope_stamp "''${PASS_SANDBOX_SCOPE_KEY:-}"
           set_claim "pass $*"
+          # GPG runs with --no-autostart, and a reboot leaves the agent down.
+          gpgconf --launch gpg-agent >/dev/null 2>&1 || true
           exec pass "$@"
           ;;
       esac
